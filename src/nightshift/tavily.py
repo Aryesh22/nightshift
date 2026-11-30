@@ -163,7 +163,13 @@ class TavilyClient:
             receipts = []
             failures = list(data.get("failed_results") or [])
             for item in data["results"]:
-                url = public_url(item["url"])
+                try:
+                    url = public_url(item["url"])
+                except (ValueError, KeyError, TypeError) as exc:
+                    # One odd result must not discard the rest of a paid response.
+                    failures.append({"url": str(item.get("url", ""))[:500] if isinstance(item, dict) else "",
+                                     "error": f"unusable result URL: {exc}"})
+                    continue
                 if endpoint == "extract" and url not in body["urls"]:
                     failures.append({"url": url, "error": "extraction URL was not in the approved request"})
                     continue

@@ -1,4 +1,4 @@
-"""Async client for Nemotron models on Nebius Token Factory or OpenRouter (OpenAI-compatible API).
+"""Async client for NVIDIA Nemotron models served by OpenRouter (OpenAI-compatible API).
 
 Every call goes through the response cache and the hard budget. The `thinking`
 argument is the router's knob: 0 disables reasoning, N > 0 enables it and allows up
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import math
 import re
 from dataclasses import dataclass, replace
 
@@ -20,12 +20,48 @@ from nightshift.llm.budget import Budget, BudgetExceeded, cost_usd
 from nightshift.llm.cache import ResponseCache, cache_key
 
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+MAX_RETRY_AFTER_S = 60.0
 THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
-# Token Factory's exact knob for a reasoning budget is unconfirmed; scripts/check_models.py
-# probes it. Until then the budget is enforced through max_tokens.
-SEND_REASONING_BUDGET = os.getenv("NIGHTSHIFT_SEND_REASONING_BUDGET", "0") == "1"
+
+class RateLimited(RuntimeError):
+    """OpenRouter refused the request for rate or quota reasons; the message is OpenRouter's own."""
+
+
+def _provider_message(response: httpx.Response) -> str:
+    try:
+        error = response.json().get("error", {})
+        message = str(error.get("message") or "")
+        raw = (error.get("metadata") or {}).get("raw")
+        return (message + (f" ({raw})" if raw else "")).strip()[:400] or response.text[:400]
+    except (ValueError, AttributeError):
+        return response.text[:400]
+
+
+def _reset_time(response: httpx.Response) -> str:
+    """OpenRouter's X-RateLimit-Reset (epoch milliseconds) as a UTC time, if present."""
+    from datetime import datetime, timezone
+
+    value = response.headers.get("x-ratelimit-reset")
+    if value is None:
+        try:
+            headers = (response.json().get("error", {}).get("metadata") or {}).get("headers") or {}
+            value = headers.get("X-RateLimit-Reset")
+        except (ValueError, AttributeError):
+            value = None
+    try:
+        return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+class ProviderError(RuntimeError):
+    """OpenRouter returned HTTP 200 with an error object instead of a completion."""
+
+    def __init__(self, code: object, message: str):
+        super().__init__(f"provider error {code}: {message}")
+        self.code = code if type(code) is int else None
 
 
 @dataclass(frozen=True)
@@ -67,14 +103,20 @@ def split_reasoning(message: dict) -> tuple[str, str]:
     return content.strip(), reasoning.strip()
 
 
-def thinking_fields(provider: str, thinking: int) -> dict:
-    """Provider-specific request fields that turn reasoning off (0) or on with a budget."""
-    if provider == "openrouter":
-        return {"reasoning": {"max_tokens": thinking} if thinking > 0 else {"enabled": False}}
-    fields: dict = {"chat_template_kwargs": {"enable_thinking": thinking > 0}}
-    if thinking > 0 and SEND_REASONING_BUDGET:
-        fields["reasoning_budget"] = thinking
-    return fields
+def thinking_fields(thinking: int) -> dict:
+    """OpenRouter request fields that turn reasoning off (0) or on with a token budget."""
+    return {"reasoning": {"max_tokens": thinking} if thinking > 0 else {"enabled": False}}
+
+
+def retry_after_seconds(response: httpx.Response | None) -> float:
+    """Seconds requested by a Retry-After header (numeric form only), capped."""
+    if response is None:
+        return 0.0
+    try:
+        value = float(response.headers.get("retry-after", "0"))
+    except ValueError:
+        return 0.0
+    return min(max(value, 0.0), MAX_RETRY_AFTER_S) if math.isfinite(value) else 0.0
 
 
 def estimate_tokens(messages: list[dict]) -> int:
@@ -131,7 +173,7 @@ class NemotronClient:
             "messages": messages,
             "max_tokens": max_tokens + thinking,
             "temperature": temperature,
-            **thinking_fields(spec.provider, thinking),
+            **thinking_fields(thinking),
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
@@ -147,12 +189,13 @@ class NemotronClient:
             raise ValueError("request's conservative token bound exceeds the model context")
         worst_case = cost_usd(spec, input_bound, body["max_tokens"])
         for retry in range(retries + 1):
+            wait_s = 0.0
             async with self._limits[tier]:
                 reservation = self.budget.reserve(worst_case)
                 attempt = self.budget.submitted(reservation, tier, stage)
                 attempt.update(model_id=spec.model_id, base_url=spec.base_url,
                                max_tokens=body["max_tokens"], input_bound=input_bound,
-                               requested_controls=thinking_fields(spec.provider, thinking))
+                               requested_controls=thinking_fields(thinking))
                 try:
                     data = await self._post(spec, body)
                     # Parsing is part of the accounting guard: a malformed 200 response
@@ -167,8 +210,11 @@ class NemotronClient:
                         attempt.update(input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                                        reported_usd=result.cost_usd)
                         if result.input_tokens > input_bound or result.output_tokens > body["max_tokens"]:
-                            self.budget.blocked_reason = "provider token usage exceeded the request bound"
-                            raise BudgetExceeded(self.budget.blocked_reason)
+                            if not spec.is_free:
+                                self.budget.blocked_reason = "provider token usage exceeded the request bound"
+                                raise BudgetExceeded(self.budget.blocked_reason)
+                            # A $0 model cannot overspend; keep the receipt instead of halting the run.
+                            attempt["warning"] = "provider token usage exceeded the request bound"
                         self.budget.settle(reservation, result.cost_usd, tier=tier, stage=stage)
                         attempt.update(status="settled", cost_usd=result.cost_usd)
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -183,7 +229,22 @@ class NemotronClient:
                     else:
                         self.budget.release(reservation)
                         attempt["status"] = "rejected"
+                    if status == 429:
+                        detail = _provider_message(exc.response)
+                        daily = "per-day" in detail.lower() or "per day" in detail.lower()
+                        if daily or retry == retries:
+                            resets = _reset_time(exc.response)
+                            hint = f" Resets at {resets}." if resets else ""
+                            if daily and "credit" not in detail.lower():
+                                hint += " Add credits on OpenRouter for a higher allowance, or set NIGHTSHIFT_MODEL_PROFILE=paid."
+                            raise RateLimited(f"OpenRouter rate limit (HTTP 429): {detail or 'no detail'}.{hint}") from exc
                     if status not in RETRYABLE_STATUS or retry == retries:
+                        raise
+                    wait_s = retry_after_seconds(exc.response) or (min(15 * 2**retry, 60) if status == 429 else 0)
+                except ProviderError as exc:
+                    # The request reached a provider; whether it was billed is unknown.
+                    self.budget.mark_pending(attempt, str(exc)[:300])
+                    if (exc.code is not None and exc.code not in RETRYABLE_STATUS) or retry == retries:
                         raise
                 except httpx.TransportError as exc:
                     self.budget.mark_pending(attempt, f"ambiguous transport: {type(exc).__name__}")
@@ -196,15 +257,19 @@ class NemotronClient:
                 else:
                     self.cache.put(key, data)
                     return result
-            await asyncio.sleep(min(2**retry, 30))
+            await asyncio.sleep(max(min(2**retry, 30), wait_s))
         raise AssertionError("unreachable")
 
     async def _post(self, spec: ModelSpec, body: dict) -> dict:
         url = spec.base_url.rstrip("/") + "/chat/completions"
-        headers = {"Authorization": f"Bearer {self.settings.api_key}"}
+        headers = {"Authorization": f"Bearer {self.settings.api_key}", "X-Title": "Nightshift"}
         resp = await self.http.post(url, json=body, headers=headers)
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        if isinstance(data, dict) and not data.get("choices") and isinstance(data.get("error"), dict):
+            error = data["error"]
+            raise ProviderError(error.get("code"), str(error.get("message", "unknown error"))[:500])
+        return data
 
     def _result(self, spec: ModelSpec, thinking: int, data: dict, cached: bool) -> LLMResult:
         choice = data["choices"][0]
@@ -214,6 +279,12 @@ class NemotronClient:
         output_tokens = usage.get("completion_tokens", 0)
         if any(type(n) is not int or n < 0 for n in (input_tokens, output_tokens)):
             raise ValueError("provider token usage must contain nonnegative integers")
+        # OpenRouter reports the billed amount as usage.cost (USD); prefer it to our price table.
+        reported = usage.get("cost")
+        if type(reported) in (int, float) and math.isfinite(reported) and reported >= 0:
+            billed = float(reported)
+        else:
+            billed = cost_usd(spec, input_tokens, output_tokens)
         return LLMResult(
             tier=spec.tier,
             model_id=spec.model_id,
@@ -222,7 +293,7 @@ class NemotronClient:
             reasoning=reasoning,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=0.0 if cached else cost_usd(spec, input_tokens, output_tokens),
+            cost_usd=0.0 if cached else billed,
             cached=cached,
             finish_reason=choice.get("finish_reason"),
         )

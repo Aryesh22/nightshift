@@ -1,14 +1,14 @@
-"""Regenerate samples/report.json and multi-run samples in samples/runs/.
+"""Regenerate the synthetic sample reports.
 
-Usage: python samples/make_sample_report.py
-Covers every status the dashboard must render, including rejected and unresolved,
-with rich v1.1 Core contracts, Tavily retrieval receipts, and active refutation traces.
-Generates:
-  - samples/report.json (main showcase sample)
-  - samples/runs/python-dotenv-core.json
-  - samples/runs/tomlkit-core.json
-  - samples/runs/packaging-core.json
-  - samples/runs/index.json (run manifest for dashboard campaign picker)
+Usage: uv run python samples/make_sample_report.py
+
+Every library, finding, cost and receipt here is invented ("fakelib", "quillparse",
+example.org URLs) and each report carries "synthetic": true, so the viewer labels it.
+Never put invented findings under a real library's name.
+
+Writes:
+  - samples/report.json: the schema reference used by tests and docs
+  - src/nightshift/web/samples/*.json: reports bundled with `nightshift serve`
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from nightshift.tavily import RetrievalReceipt
 
 
 def make_fakelib_report() -> Report:
-    docs = "https://fakelib.readthedocs.io/en/1.4.2/api.html"
+    docs = "https://docs.example.org/fakelib/1.4.2/api.html"
     repo = "https://github.com/example/fakelib"
 
     roundtrip = ContractRef(
@@ -291,7 +291,7 @@ def make_fakelib_report() -> Report:
     ]
 
     return Report(
-        run_id="FAKE-2026-10-23-fakelib",
+        run_id="sample-fakelib-core",
         library=Library(name="fakelib", version="1.4.2", repo=repo),
         stats=Stats(
             contracts=12,
@@ -307,6 +307,9 @@ def make_fakelib_report() -> Report:
         retrieval_receipts=retrieval_receipts,
         contracts=sample_contracts,
         _extra={
+            "synthetic": True,
+            "stopped_reason": None,
+            "airgapped": False,
             "tavily_ledger": {
                 "limit": 1000.0,
                 "used": 23.0,
@@ -321,318 +324,91 @@ def make_fakelib_report() -> Report:
 
 
 
-def make_dotenv_report() -> Report:
-    repo = "https://github.com/theskumar/python-dotenv"
-    contract_parse = ContractRef(
-        contract_id="dotenv.parse.roundtrip",
+def make_stopped_report() -> Report:
+    """A fictional run that hit its budget mid-investigation: nothing validated, one open lead."""
+    docs = "https://docs.example.org/quillparse/0.9.0/reference.html"
+    repo = "https://github.com/example/quillparse"
+    contract = ContractRef(
+        contract_id="quillparse.tokens.roundtrip",
         version=1,
-        hash=sha256_text("dotenv.parse.roundtrip:v1"),
+        hash=sha256_text("quillparse.tokens.roundtrip:v1"),
         family="roundtrip",
-        claim="dotenv_values(stream) round-trips serialize_env(mapping) for valid mappings.",
+        claim="For any list of tokens produced by tokenize(), render(tokens) reproduces the input text.",
         status="explicit",
-        evidence=[
-            EvidenceRef("https://github.com/theskumar/python-dotenv/blob/v1.0.1/README.md",
-                        "Key-value pairs can be parsed from and written to env files.",
-                        "live 2026-10-26T12:00:00Z", sha256_text("dotenv README")),
-        ],
+        evidence=[EvidenceRef(
+            source=docs + "#quillparse.render",
+            excerpt="render() is the inverse of tokenize(): render(tokenize(text)) == text.",
+            retrieved="pinned repository",
+            content_hash=sha256_text("render() is the inverse of tokenize(): render(tokenize(text)) == text."),
+        )],
     )
-    contract_find = ContractRef(
-        contract_id="dotenv.find.domain",
-        version=1,
-        hash=sha256_text("dotenv.find.domain:v1"),
-        family="roundtrip",
-        claim="find_dotenv(filename) locates .env file in parent directories.",
-        status="explicit",
-        evidence=[EvidenceRef("README.md", "find_dotenv searches parent directories.", "manual", sha256_text("find"))],
-    )
-
-    f1 = Finding(
-        id="dotenv_f1",
-        title="dotenv_values drops internal quotes in double-quoted values",
-        status="human_validated",
-        contract=contract_parse,
-        repro='import io\nfrom dotenv import dotenv_values\nstream = io.StringIO(\'KEY="val"quote"\')\nprint(dotenv_values(stream_=stream))',
-        actual="{'KEY': 'val'}",
-        expected="{'KEY': 'val\"quote'}",
-        control="{'KEY': 'plain_value'} parses correctly",
+    finding = Finding(
+        id="f1",
+        title="render(tokenize(text)) loses a trailing backslash",
+        status="unresolved",
+        contract=contract,
+        repro=("from quillparse import render, tokenize\n"
+               "text = 'path\\\\'\n"
+               "assert render(tokenize(text)) == text\n"),
+        actual="'path'",
+        expected="'path\\\\'",
         replays_passed=3,
         replays_attempted=3,
         checks=[
-            Check("Does plain value parse correctly?", "run_control_input", json.dumps({"kind": "passed"}), "supports"),
-            Check("Does documentation allow internal quotes?", "inspect_doc_and_source", json.dumps({"doc": "supports escaped quotes"}), "supports"),
-            Check("Check single quote boundary neighborhood", "check_boundary_neighborhood", json.dumps({"inputs": ["'val\\'quote'"]}), "supports"),
-            Check("Search known issues on quote escaping", "search_known_issues_tavily", json.dumps({"outcome": "no_match_found"}), "neutral"),
+            Check("Does the same frozen violation replay in three fresh processes?", "fresh_process_replay",
+                  json.dumps([{"matched": True}, {"matched": True}, {"matched": True}]), "supports"),
+            Check("Does a documented normal input work in this environment?", "run_control_input",
+                  json.dumps({"input": "'plain text'", "kind": "passed"}), "supports"),
         ],
-        known_behaviour=KnownBehaviour("no_match_found", [], "No matching issue on internal unescaped quote truncation."),
-        root_cause="Regex parser matches up to next unescaped quote without lookahead.",
-        cost_usd=0.042,
-        route_trace=[RouteStep("contract", "lightning", 0, 0.002), RouteStep("investigate", "super", 512, 0.020), RouteStep("review", "ultra", 1024, 0.020)],
+        uncertainty="budget: call needs up to $0.0031 but only $0.0004 of $0.25 remains",
+        cost_usd=0.21,
+        route_trace=[RouteStep("contract", "lightning", 0, 0.02), RouteStep("strategy", "lightning", 0, 0.03),
+                     RouteStep("adapter_review", "super", 512, 0.06), RouteStep("investigate", "super", 512, 0.10)],
     )
-    f2 = Finding(
-        id="dotenv_f2",
-        title="find_dotenv('') raises ValueError on empty filename",
-        status="rejected",
-        contract=contract_find,
-        repro="from dotenv import find_dotenv\nfind_dotenv('')",
-        actual="ValueError",
-        expected="''",
-        rejection_reason="Empty filename is outside documented contract domain for file discovery.",
-        checks=[
-            Check("Is empty filename valid?", "inspect_doc_and_source", json.dumps({"doc": "filename must be non-empty"}), "refutes"),
-        ],
-        cost_usd=0.008,
-        route_trace=[RouteStep("investigate", "super", 256, 0.008)],
-    )
-
-    receipt = RetrievalReceipt(
-        url="https://github.com/theskumar/python-dotenv/blob/v1.0.1/README.md",
-        retrieved_at="2026-10-26T12:00:00Z",
-        content_hash=sha256_text("python-dotenv README documentation content"),
-        excerpt="Key-value pairs can be parsed from and written to env files.",
-        request_id="tvly-dotenv-001",
-        status="live",
-        endpoint="extract",
-        text="python-dotenv reads key-value pairs from .env and sets them as environment variables.",
-        response_hash=sha256_text("dotenv_resp_001"),
-        credits=1.0,
-        credit_status="reported",
-        source_version="1.0.1",
-        version_match=True,
-    )
-
     return Report(
-        run_id="2026-10-26-081200-core-python-dotenv",
-        library=Library(name="python-dotenv", version="1.0.1", repo=repo),
-        stats=Stats(contracts=4, campaigns=8, infra_failures=0, cost_usd=0.42, tavily_credits=4.0, human_review_minutes=8.0),
-        cost_by_model={"lightning": 0.12, "super": 0.20, "ultra": 0.10},
-        findings=[f1, f2],
+        run_id="sample-quillparse-budget-stop",
+        library=Library(name="quillparse", version="0.9.0", repo=repo),
+        stats=Stats(contracts=1, campaigns=4, infra_failures=1, cost_usd=0.2496, tavily_credits=0),
+        cost_by_model={"lightning": 0.05, "super": 0.1996},
+        findings=[finding],
         mode="core",
-        retrieval_receipts=[receipt.to_dict()],
-        contracts=[asdict(contract_parse), asdict(contract_find)],
-        _extra={"tavily_ledger": {"limit": 1000.0, "used": 4.0, "blocked": False, "reported": 4.0, "estimated": 0.0, "pending": 0.0}},
-        _include_fields={"mode", "retrieval_receipts", "contracts"},
+        contracts=[{"contract_id": contract.contract_id, "package": "quillparse", "package_revision": "0.9.0",
+                    "family": "roundtrip", "apis": ["quillparse.tokenize", "quillparse.render"],
+                    "claim": contract.claim, "status": "explicit", "version": 1, "hash": contract.hash}],
+        _extra={"synthetic": True,
+                "stopped_reason": "budget: call needs up to $0.0031 but only $0.0004 of $0.25 remains",
+                "airgapped": True},
+        _include_fields={"mode", "contracts"},
     )
 
 
-
-def make_tomlkit_report() -> Report:
-    repo = "https://github.com/sdispater/tomlkit"
-    contract_rt = ContractRef(
-        contract_id="tomlkit.dumps.roundtrip",
-        version=1,
-        hash=sha256_text("tomlkit.dumps.roundtrip:v1"),
-        family="roundtrip",
-        claim="parse(dumps(doc)) == doc while preserving comments and whitespace.",
-        status="explicit",
-        evidence=[EvidenceRef("https://tomlkit.readthedocs.io/en/latest/", "Style-preserving TOML library.", "live 2026-10-26T12:10:00Z", sha256_text("tomlkit docs"))],
-    )
-    contract_key = ContractRef(
-        contract_id="tomlkit.key.domain",
-        version=1,
-        hash=sha256_text("tomlkit.key.domain:v1"),
-        family="roundtrip",
-        claim="parse('a.b = 1') parses dotted keys.",
-        status="explicit",
-        evidence=[EvidenceRef("docs", "Dotted keys are supported in TOML v1.0.0", "manual", sha256_text("tomlkit dotted"))],
-    )
-
-    f1 = Finding(
-        id="tomlkit_f1",
-        title="Inline table comment loss during serialization roundtrip",
-        status="human_validated",
-        contract=contract_rt,
-        repro="import tomlkit\ns = 'table = { a = 1 # comment\\n }'\nprint(tomlkit.dumps(tomlkit.parse(s)))",
-        actual="'table = { a = 1 }'",
-        expected="table = { a = 1 # comment\\n }",
-        control="'table = { a = 1 }' roundtrips cleanly",
-        replays_passed=3,
-        replays_attempted=3,
-        checks=[
-            Check("Does plain inline table roundtrip?", "run_control_input", json.dumps({"kind": "passed"}), "supports"),
-            Check("Do docs promise comment preservation for inline tables?", "inspect_doc_and_source", json.dumps({"doc": "preserves all comments and indentation"}), "supports"),
-            Check("Check multiline comment neighborhood", "check_boundary_neighborhood", json.dumps({"inputs": ["table = { a = 1 }"]}), "supports"),
-            Check("Search known issues on inline comments", "search_known_issues_tavily", json.dumps({"outcome": "no_match_found"}), "neutral"),
-        ],
-        known_behaviour=KnownBehaviour("no_match_found", [], "No matching closed issue found."),
-        root_cause="InlineTable parser discards tokens of type Comment inside braces.",
-        cost_usd=0.058,
-        route_trace=[RouteStep("contract", "lightning", 0, 0.003), RouteStep("investigate", "super", 512, 0.025), RouteStep("review", "ultra", 1024, 0.030)],
-    )
-    f2 = Finding(
-        id="tomlkit_f2",
-        title="Bare key with space raises ParseError",
-        status="rejected",
-        contract=contract_key,
-        repro="import tomlkit\ntomlkit.parse('key with space = 1')",
-        actual="ParseError: Invalid key",
-        expected="Parsed dict",
-        rejection_reason="Bare keys cannot contain spaces under TOML v1.0.0 specification.",
-        checks=[
-            Check("Does TOML spec permit spaces in bare keys?", "inspect_doc_and_source", json.dumps({"doc": "bare keys may contain only A-Za-z0-9_-"}), "refutes"),
-        ],
-        cost_usd=0.009,
-        route_trace=[RouteStep("investigate", "super", 256, 0.009)],
-    )
-
-    receipt = RetrievalReceipt(
-        url="https://tomlkit.readthedocs.io/en/latest/",
-        retrieved_at="2026-10-26T12:10:00Z",
-        content_hash=sha256_text("tomlkit documentation content"),
-        excerpt="Style-preserving TOML library for Python.",
-        request_id="tvly-tomlkit-002",
-        status="live",
-        endpoint="extract",
-        text="tomlkit is a 1.0.0-compliant TOML library with full style-preservation support.",
-        response_hash=sha256_text("tomlkit_resp_002"),
-        credits=1.0,
-        credit_status="reported",
-        source_version="0.12.4",
-        version_match=True,
-    )
-
-    return Report(
-        run_id="2026-10-26-092500-core-tomlkit",
-        library=Library(name="tomlkit", version="0.12.4", repo=repo),
-        stats=Stats(contracts=5, campaigns=11, infra_failures=1, cost_usd=0.58, tavily_credits=5.0, human_review_minutes=12.0),
-        cost_by_model={"lightning": 0.16, "super": 0.26, "ultra": 0.16},
-        findings=[f1, f2],
-        mode="core",
-        retrieval_receipts=[receipt.to_dict()],
-        contracts=[asdict(contract_rt), asdict(contract_key)],
-        _extra={"tavily_ledger": {"limit": 1000.0, "used": 5.0, "blocked": False, "reported": 5.0, "estimated": 0.0, "pending": 0.0}},
-        _include_fields={"mode", "retrieval_receipts", "contracts"},
-    )
-
-
-
-def make_packaging_report() -> Report:
-    repo = "https://github.com/pypa/packaging"
-    contract_ver = ContractRef(
-        contract_id="packaging.version.roundtrip",
-        version=1,
-        hash=sha256_text("packaging.version.roundtrip:v1"),
-        family="roundtrip",
-        claim="Version(str(v)) == v for any valid Version instance.",
-        status="explicit",
-        evidence=[EvidenceRef("https://packaging.pypa.io/en/stable/version/", "PEP 440 version implementation.", "live 2026-10-26T12:20:00Z", sha256_text("packaging docs"))],
-    )
-    contract_spec = ContractRef(
-        contract_id="packaging.specifiers.domain",
-        version=1,
-        hash=sha256_text("packaging.specifiers.domain:v1"),
-        family="roundtrip",
-        claim="SpecifierSet('~=1.0.*') raises InvalidSpecifier",
-        status="explicit",
-        evidence=[EvidenceRef("docs", "Wildcard with compatible release is invalid", "manual", sha256_text("packaging spec"))],
-    )
-
-    f1 = Finding(
-        id="pkg_f1",
-        title="Local version segment with multiple hyphens normalizes inconsistently",
-        status="human_validated",
-        contract=contract_ver,
-        repro="from packaging.version import Version\nv = Version('1.0.0+local-build-1')\nassert Version(str(v)) == v",
-        actual="Version('1.0.0+local.build.1')",
-        expected="Version('1.0.0+local-build-1')",
-        control="Version('1.0.0') roundtrips cleanly",
-        replays_passed=3,
-        replays_attempted=3,
-        checks=[
-            Check("Does standard release roundtrip?", "run_control_input", json.dumps({"kind": "passed"}), "supports"),
-            Check("Does PEP 440 allow hyphens in local version?", "inspect_doc_and_source", json.dumps({"doc": "local versions permit alphanumeric and dots"}), "supports"),
-            Check("Check dot-separated neighborhood", "check_boundary_neighborhood", json.dumps({"inputs": ["'1.0.0+local.1'"]}), "supports"),
-            Check("Search known issues on local version hyphens", "search_known_issues_tavily", json.dumps({"outcome": "no_match_found"}), "neutral"),
-        ],
-        known_behaviour=KnownBehaviour("no_match_found", [], "No matching open issues."),
-        root_cause="Local segment canonicalization replaces hyphen with period unconditionally.",
-        cost_usd=0.036,
-        route_trace=[RouteStep("contract", "lightning", 0, 0.002), RouteStep("investigate", "super", 512, 0.018), RouteStep("review", "ultra", 1024, 0.016)],
-    )
-    f2 = Finding(
-        id="pkg_f2",
-        title="InvalidSpecifier raised for '~=1.0.*'",
-        status="rejected",
-        contract=contract_spec,
-        repro="from packaging.specifiers import SpecifierSet\nSpecifierSet('~=1.0.*')",
-        actual="InvalidSpecifier",
-        expected="SpecifierSet instance",
-        rejection_reason="PEP 440 explicitly prohibits wildcard with compatible release (~=) operator.",
-        checks=[
-            Check("Is ~= with wildcard valid in PEP 440?", "inspect_doc_and_source", json.dumps({"doc": "The prefix matching operator != does not allow wildcards"}), "refutes"),
-        ],
-        cost_usd=0.007,
-        route_trace=[RouteStep("investigate", "super", 256, 0.007)],
-    )
-
-    receipt = RetrievalReceipt(
-        url="https://packaging.pypa.io/en/stable/version/",
-        retrieved_at="2026-10-26T12:20:00Z",
-        content_hash=sha256_text("packaging documentation content"),
-        excerpt="Core utilities for Python packages (PEP 440).",
-        request_id="tvly-pkg-003",
-        status="live",
-        endpoint="extract",
-        text="packaging.version implements PEP 440 version handling.",
-        response_hash=sha256_text("pkg_resp_003"),
-        credits=1.0,
-        credit_status="reported",
-        source_version="24.0",
-        version_match=True,
-    )
-
-    return Report(
-        run_id="2026-10-26-104000-core-packaging",
-        library=Library(name="packaging", version="24.0", repo=repo),
-        stats=Stats(contracts=3, campaigns=6, infra_failures=0, cost_usd=0.36, tavily_credits=3.0, human_review_minutes=6.0),
-        cost_by_model={"lightning": 0.10, "super": 0.16, "ultra": 0.10},
-        findings=[f1, f2],
-        mode="core",
-        retrieval_receipts=[receipt.to_dict()],
-        contracts=[asdict(contract_ver), asdict(contract_spec)],
-        _extra={"tavily_ledger": {"limit": 1000.0, "used": 3.0, "blocked": False, "reported": 3.0, "estimated": 0.0, "pending": 0.0}},
-        _include_fields={"mode", "retrieval_receipts", "contracts"},
-    )
-
+def sample_reports() -> list[Report]:
+    return [make_fakelib_report(), make_stopped_report()]
 
 
 if __name__ == "__main__":
     samples_dir = Path(__file__).resolve().parent
-    runs_dir = samples_dir / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
+    bundled = samples_dir.parent / "src" / "nightshift" / "web" / "samples"
+    bundled.mkdir(parents=True, exist_ok=True)
+    for old in bundled.glob("*.json"):
+        old.unlink()
 
-    # 1. Main showcase report (fakelib)
-    fakelib_report = make_fakelib_report()
-    out_main = samples_dir / "report.json"
-    out_main.write_text(json.dumps(fakelib_report.to_dict(), indent=2) + "\n")
-    print(f"wrote {out_main}")
+    # samples/report.json stays the schema reference used by tests and docs.
+    showcase = make_fakelib_report()
+    (samples_dir / "report.json").write_text(json.dumps(showcase.to_dict(), indent=2) + "\n")
+    print(f"wrote {samples_dir / 'report.json'}")
 
-    # 2. Multi-run reports under samples/runs/
-    named_reports = [
-        ("python-dotenv-core.json", make_dotenv_report()),
-        ("tomlkit-core.json", make_tomlkit_report()),
-        ("packaging-core.json", make_packaging_report()),
-    ]
+    # The viewer ships these so `nightshift serve` has something to show before the first run,
+    # and the static build (public site) reads samples/index.json instead of the live API.
+    from nightshift.web.server import summarize
 
-    index_entries = []
-    for filename, rep in named_reports:
-        out_file = runs_dir / filename
-        out_file.write_text(json.dumps(rep.to_dict(), indent=2) + "\n")
-        print(f"wrote {out_file}")
-        index_entries.append({
-            "run_id": rep.run_id,
-            "library": rep.library.name,
-            "version": rep.library.version,
-            "repo": rep.library.repo,
-            "mode": rep.mode or "core",
-            "findings_count": len(rep.findings),
-            "status_counts": rep.status_counts(),
-            "cost_usd": rep.stats.cost_usd,
-            "cost_per_validated_finding": rep.cost_per_validated_finding,
-            "filename": filename,
-            "path": f"samples/runs/{filename}",
-        })
-
-    index_path = runs_dir / "index.json"
-    index_path.write_text(json.dumps({"runs": index_entries}, indent=2) + "\n")
-    print(f"wrote {index_path}")
-
+    rows = []
+    for report in sample_reports():
+        path = bundled / f"{report.run_id}.json"
+        payload = report.to_dict()
+        path.write_text(json.dumps(payload, indent=2) + "\n")
+        rows.append({**summarize(payload, run_id=f"sample/{report.run_id}", mtime=0, source="sample"),
+                     "file": path.name})
+        print(f"wrote {path}")
+    (bundled / "index.json").write_text(json.dumps({"runs": rows, "live": False}, indent=2) + "\n")
+    print(f"wrote {bundled / 'index.json'}")

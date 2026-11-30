@@ -1,8 +1,9 @@
 """The contract between the pipeline (Aryesh) and sandbox implementations (Jatin).
 
-The pipeline only ever talks to `SandboxExecutor`. Implementations: DockerSandbox for local
-development, NebiusContreeSandbox for Token Factory Sandboxes. Generated code must only
-ever run through an executor, never directly on the host.
+The pipeline only ever talks to `SandboxExecutor`. Implementations: DockerSandbox (local
+Docker engine), RemoteDockerSandbox (Docker over SSH on a VM you control) and
+UnsafeLocalSandbox (trusted targets only). Generated code must only ever run through
+an executor.
 
 Expectations for every implementation:
 - `prepare` clones `repo_url` at `ref` into the sandbox working directory (a git checkout,
@@ -59,3 +60,6 @@ class SandboxExecutor(ABC):
 
     @abstractmethod
     async def close(self, env: EnvHandle) -> None: ...
+
+    async def check(self) -> None:
+        """Raise SandboxError if the backend is unreachable. Callers run this before any model call."""

@@ -1,0 +1,70 @@
+{
+  "name": "nightshift-fixtures-v1",
+  "description": "Five small libraries with documented promises: four with known defects and one clean control. Only tasks/*/repo is shown to the system under test; this file and tasks/*/fixes are the answer key.",
+  "tasks": [
+    {
+      "task_id": "toycodec",
+      "path": "tasks/toycodec/repo",
+      "package": "toycodec",
+      "doc_paths": ["README.md"],
+      "known_defects": ["decode-strips-value-whitespace", "slugify-fast-whitespace"],
+      "fixes": {
+        "decode-strips-value-whitespace": "tasks/toycodec/fixes/decode-strips-value-whitespace",
+        "slugify-fast-whitespace": "tasks/toycodec/fixes/slugify-fast-whitespace"
+      },
+      "budget_usd": 0.5,
+      "max_targets": 4,
+      "variants_per_target": 2,
+      "max_examples": 200
+    },
+    {
+      "task_id": "envcodec",
+      "path": "tasks/envcodec/repo",
+      "package": "envcodec",
+      "doc_paths": ["README.md"],
+      "known_defects": ["dump-env-edge-whitespace"],
+      "fixes": {"dump-env-edge-whitespace": "tasks/envcodec/fixes/dump-env-edge-whitespace"},
+      "budget_usd": 0.5,
+      "max_targets": 4,
+      "variants_per_target": 2,
+      "max_examples": 200
+    },
+    {
+      "task_id": "vercanon",
+      "path": "tasks/vercanon/repo",
+      "package": "vercanon",
+      "doc_paths": ["README.md"],
+      "known_defects": ["normalize-version-prerelease"],
+      "fixes": {"normalize-version-prerelease": "tasks/vercanon/fixes/normalize-version-prerelease"},
+      "budget_usd": 0.5,
+      "max_targets": 4,
+      "variants_per_target": 2,
+      "max_examples": 200
+    },
+    {
+      "task_id": "iniparser",
+      "path": "tasks/iniparser/repo",
+      "package": "iniparser",
+      "doc_paths": ["README.md"],
+      "known_defects": ["ini-value-whitespace-lost"],
+      "fixes": {"ini-value-whitespace-lost": "tasks/iniparser/fixes/ini-value-whitespace-lost"},
+      "budget_usd": 0.5,
+      "max_targets": 4,
+      "variants_per_target": 2,
+      "max_examples": 200
+    },
+    {
+      "task_id": "urlcanon",
+      "path": "tasks/urlcanon/repo",
+      "package": "urlcanon",
+      "doc_paths": ["README.md"],
+      "known_defects": [],
+      "fixes": {},
+      "negative_control": true,
+      "budget_usd": 0.5,
+      "max_targets": 4,
+      "variants_per_target": 2,
+      "max_examples": 200
+    }
+  ]
+}

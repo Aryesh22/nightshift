@@ -101,9 +101,12 @@ async def run_core(config, client, sandbox, *, tavily=None):
             except Exception as exc:
                 errors.append({"stage": "documentation_retrieval", "error": type(exc).__name__, "message": str(exc)})
         (directory / "docs_digest.json").write_text(bundle.digest())
+        dropped: list[str] = []
         contracts_result, extraction_trace = await extract_contracts(client, bundle, config.package,
-                                                                      config.max_targets, namespace=namespace)
+                                                                      config.max_targets, namespace=namespace,
+                                                                      rejected=dropped)
         traces.extend(extraction_trace)
+        errors.extend({"stage": "contract", "error": "dropped", "message": reason} for reason in dropped)
         if contracts_result is None:
             stopped = "contract extraction did not yield validated documentation-backed records"
             return checkpoint()

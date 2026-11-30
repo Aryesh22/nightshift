@@ -115,7 +115,10 @@ def _load(name, source, **inject):
     return module
 
 
-_adapter = _load("nightshift_adapter", {adapter_source!r})
+# The target packages' top-level modules are provided, so a missing `import` cannot sink a harness.
+# Fidelity is still enforced at run time by _invoke.
+_adapter = _load("nightshift_adapter", {adapter_source!r},
+                 **{{_root: importlib.import_module(_root) for _root in {{_a.split(".")[0] for _a in _APIS}}}})
 _strategy = _load("nightshift_strategy", {strategy_source!r}, st=st)
 _precondition = eval(compile("lambda x: " + {precondition!r}, "<precondition>", "eval"))
 '''

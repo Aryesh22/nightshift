@@ -82,6 +82,24 @@ class Budget:
         self.by_tier[tier] += actual_usd
         self.by_stage[stage] += actual_usd
 
+    def absorb(self, child: Budget) -> None:
+        """Fold a finished sub-budget (one benchmark run) into this one.
+
+        Spend and still-encumbered reservations both count, so a parent cap covers
+        every child; a child's provider-usage anomaly blocks the parent too.
+        """
+        self.spent_usd += child.spent_usd
+        self.reserved_usd += child.reserved_usd
+        for tier, amount in child.by_tier.items():
+            self.by_tier[tier] += amount
+        for stage, amount in child.by_stage.items():
+            self.by_stage[stage] += amount
+        self.calls += child.calls
+        self.attempts.extend(child.attempts)
+        self.pending.extend(child.pending)
+        if child.blocked_reason and not self.blocked_reason:
+            self.blocked_reason = child.blocked_reason
+
     def summary(self) -> dict:
         return {
             "limit_usd": self.limit_usd,

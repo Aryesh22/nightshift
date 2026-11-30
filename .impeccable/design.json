@@ -1,0 +1,399 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-30T15:08:53+00:00",
+  "title": "Design System: Nightshift",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "neutral",
+        "displayName": "Departure-Board Ink",
+        "canonical": "#0b0d10",
+        "tonalRamp": [
+          "#1f252d",
+          "#374150",
+          "#4f5d72",
+          "#667995",
+          "#8897ad",
+          "#abb5c5",
+          "#cdd4dd",
+          "#f0f2f5"
+        ]
+      },
+      "slate": {
+        "role": "neutral",
+        "displayName": "Slate Panel",
+        "canonical": "#1c2127",
+        "tonalRamp": [
+          "#20262d",
+          "#38424e",
+          "#515f70",
+          "#697c92",
+          "#8a99ab",
+          "#acb7c4",
+          "#ced4dc",
+          "#f0f2f4"
+        ]
+      },
+      "steel": {
+        "role": "neutral",
+        "displayName": "Steel Label",
+        "canonical": "#555b63",
+        "tonalRamp": [
+          "#232629",
+          "#3e4349",
+          "#595f68",
+          "#747c87",
+          "#939aa2",
+          "#b3b7bd",
+          "#d2d5d8",
+          "#f1f2f3"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Terminal Panel",
+        "canonical": "#e6e8eb",
+        "tonalRamp": [
+          "#22252a",
+          "#3c424b",
+          "#565e6b",
+          "#707b8c",
+          "#9099a6",
+          "#b0b6c0",
+          "#d0d4da",
+          "#f1f2f4"
+        ]
+      },
+      "stock": {
+        "role": "neutral",
+        "displayName": "Pass Stock",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#262626",
+          "#434343",
+          "#616161",
+          "#7e7e7e",
+          "#9b9b9b",
+          "#b8b8b8",
+          "#d5d5d5",
+          "#f2f2f2"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Hairline Rule",
+        "canonical": "#c5cad0",
+        "tonalRamp": [
+          "#22262a",
+          "#3c434a",
+          "#56606b",
+          "#717c8b",
+          "#909aa5",
+          "#b1b7bf",
+          "#d1d5d9",
+          "#f1f2f4"
+        ]
+      },
+      "rule-strong": {
+        "role": "neutral",
+        "displayName": "Perforation Rule",
+        "canonical": "#8d939a",
+        "tonalRamp": [
+          "#242629",
+          "#3f4347",
+          "#5b6066",
+          "#767d85",
+          "#959aa1",
+          "#b4b8bc",
+          "#d3d5d8",
+          "#f1f2f3"
+        ]
+      },
+      "text-soft": {
+        "role": "neutral",
+        "displayName": "Soft Ink",
+        "canonical": "#3b4148",
+        "tonalRamp": [
+          "#22262a",
+          "#3d434a",
+          "#57606a",
+          "#717d8a",
+          "#919aa5",
+          "#b1b7bf",
+          "#d1d5d9",
+          "#f1f2f4"
+        ]
+      },
+      "alert": {
+        "role": "primary",
+        "displayName": "Gate Change Yellow",
+        "canonical": "#ffd400",
+        "tonalRamp": [
+          "#4c4000",
+          "#877000",
+          "#c1a100",
+          "#fbd100",
+          "#ffdd37",
+          "#ffe771",
+          "#fff1ab",
+          "#fffbe6"
+        ]
+      },
+      "alert-wash": {
+        "role": "primary",
+        "displayName": "Held Change Wash",
+        "canonical": "#fff4b8",
+        "tonalRamp": [
+          "#4c4100",
+          "#877200",
+          "#c1a300",
+          "#fbd400",
+          "#ffe037",
+          "#ffe971",
+          "#fff2ab",
+          "#fffbe6"
+        ]
+      },
+      "code-ground": {
+        "role": "neutral",
+        "displayName": "Terminal Ground",
+        "canonical": "#14181d",
+        "tonalRamp": [
+          "#1f252d",
+          "#374250",
+          "#4f5f72",
+          "#677b95",
+          "#8899ad",
+          "#abb7c5",
+          "#cdd4dd",
+          "#f0f2f5"
+        ]
+      },
+      "code-text": {
+        "role": "neutral",
+        "displayName": "Terminal Text",
+        "canonical": "#e6e9ed",
+        "tonalRamp": [
+          "#20252c",
+          "#38424e",
+          "#515e70",
+          "#697b92",
+          "#8b98ab",
+          "#acb6c4",
+          "#ced4dc",
+          "#f0f2f4"
+        ]
+      },
+      "night-ground": {
+        "role": "neutral",
+        "displayName": "Night Board",
+        "canonical": "#0b0d10",
+        "tonalRamp": [
+          "#1f252d",
+          "#374150",
+          "#4f5d72",
+          "#667995",
+          "#8897ad",
+          "#abb5c5",
+          "#cdd4dd",
+          "#f0f2f5"
+        ]
+      },
+      "night-stock": {
+        "role": "neutral",
+        "displayName": "Night Stock",
+        "canonical": "#161a1f",
+        "tonalRamp": [
+          "#20262d",
+          "#38424f",
+          "#505f71",
+          "#687b93",
+          "#8a99ac",
+          "#acb7c4",
+          "#ced4dc",
+          "#f0f2f4"
+        ]
+      },
+      "night-rule": {
+        "role": "neutral",
+        "displayName": "Night Rule",
+        "canonical": "#2b3139",
+        "tonalRamp": [
+          "#21252c",
+          "#3a424d",
+          "#535f6e",
+          "#6c7b8f",
+          "#8d99a9",
+          "#aeb7c2",
+          "#cfd4db",
+          "#f0f2f4"
+        ]
+      },
+      "night-text": {
+        "role": "neutral",
+        "displayName": "Night Text",
+        "canonical": "#eef0f2",
+        "tonalRamp": [
+          "#21262b",
+          "#3a434c",
+          "#54616d",
+          "#6d7e8e",
+          "#8d9ba8",
+          "#aeb8c1",
+          "#d0d5db",
+          "#f1f2f4"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The run's library name; the site's hero line."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Section titles on the public site and empty states."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Finding titles and field titles."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "All prose."
+      },
+      "data": {
+        "displayName": "Data",
+        "purpose": "Ids, costs, counts, hashes; tabular figures."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Labels above values, table headers, chips, buttons."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Every transition and the board rerank."
+      },
+      {
+        "name": "rerank",
+        "value": "520ms",
+        "purpose": "Rows sliding to their new rank when a live run changes."
+      },
+      {
+        "name": "state",
+        "value": "160ms",
+        "purpose": "Hover and pressed colour changes."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "stack",
+        "value": "640px"
+      },
+      {
+        "name": "rail-strip",
+        "value": "860px"
+      },
+      {
+        "name": "pass-stack",
+        "value": "1100px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Status chips",
+      "kind": "chip",
+      "refersTo": "chip-needs-review",
+      "description": "One vocabulary for finding status across board, pass and site.",
+      "html": "<span class=\"ds-chip ds-chip-review\">Needs review</span> <span class=\"ds-chip ds-chip-valid\">Validated</span> <span class=\"ds-chip\">Unresolved</span> <span class=\"ds-chip ds-chip-out\">Ruled out</span>",
+      "css": ".ds-chip { display: inline-flex; padding: 3px 9px; border: 1px solid #0b0d10; border-radius: 3px; color: #0b0d10; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; } .ds-chip-review { background: #ffd400; border-color: #ffd400; } .ds-chip-valid { background: #0b0d10; color: #fff; } .ds-chip-out { color: #555b63; border-color: #555b63; }"
+    },
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The main action on a surface: ink, never yellow.",
+      "html": "<a class=\"ds-btn-primary\" href=\"#\">Read a sample report</a>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; background: #0b0d10; color: #fff; border: 1.5px solid #0b0d10; border-radius: 4px; text-decoration: none; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; transition: background-color 160ms, color 160ms; } .ds-btn-primary:hover { background: #fff; color: #0b0d10; } .ds-btn-primary:focus-visible { outline: 2px solid #0b0d10; outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Outlined companion action.",
+      "html": "<a class=\"ds-btn-secondary\" href=\"#\">Run it on a library</a>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; background: transparent; color: #0b0d10; border: 1.5px solid #0b0d10; border-radius: 4px; text-decoration: none; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; transition: background-color 160ms, color 160ms; } .ds-btn-secondary:hover { background: #0b0d10; color: #fff; } .ds-btn-secondary:focus-visible { outline: 2px solid #0b0d10; outline-offset: 2px; }"
+    },
+    {
+      "name": "Segment strip",
+      "kind": "custom",
+      "refersTo": null,
+      "description": "Labelled values divided by vertical rules, used for run metadata and pass segments.",
+      "html": "<dl class=\"ds-segs\"><div><dt>Mode</dt><dd>core</dd></div><div><dt>Contracts</dt><dd>12</dd></div><div><dt>Spent</dt><dd>$0.87</dd></div></dl>",
+      "css": ".ds-segs { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0; background: #fff; border: 1px solid #c5cad0; border-radius: 6px; } .ds-segs div { padding: 12px 16px; border-left: 1px solid #c5cad0; } .ds-segs div:first-child { border-left: 0; } .ds-segs dt { color: #555b63; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; font-weight: 500; } .ds-segs dd { margin: 4px 0 0; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-weight: 600; }"
+    },
+    {
+      "name": "Waiting notice",
+      "kind": "custom",
+      "refersTo": null,
+      "description": "Icon cell beside the message; yellow when a person is needed.",
+      "html": "<p class=\"ds-notice\"><span class=\"ds-notice-cell\"><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"><path d=\"M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18z\"/><path d=\"M12 7.5v5.5\"/><path d=\"M12 16.5v.01\"/></svg></span><span class=\"ds-notice-text\"><strong>1 finding needs your review.</strong> A person has to reproduce it before anyone calls it a bug.</span></p>",
+      "css": ".ds-notice { display: grid; grid-template-columns: 48px 1fr; margin: 0; background: #fff; border: 1px solid #c5cad0; border-radius: 6px; overflow: hidden; font-family: system-ui, sans-serif; } .ds-notice-cell { display: grid; place-items: center; background: #ffd400; color: #0b0d10; } .ds-notice-text { padding: 12px 16px; }"
+    },
+    {
+      "name": "Tab strip",
+      "kind": "nav",
+      "refersTo": "tab-selected",
+      "description": "Segmented run-detail tabs; the selected tab fills ink.",
+      "html": "<div class=\"ds-tabs\" role=\"tablist\"><button class=\"ds-tab\" aria-selected=\"true\">Contracts</button><button class=\"ds-tab\">Campaigns</button><button class=\"ds-tab\">Cost</button></div>",
+      "css": ".ds-tabs { display: inline-flex; border: 1px solid #8d939a; border-radius: 6px; overflow: hidden; } .ds-tab { padding: 8px 16px; border: 0; border-left: 1px solid #8d939a; background: #fff; color: #0b0d10; cursor: pointer; font-family: 'Martian Mono', ui-monospace, monospace; font-stretch: 87.5%; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; } .ds-tab:first-child { border-left: 0; } .ds-tab[aria-selected=true] { background: #0b0d10; color: #fff; } .ds-tab:focus-visible { outline: 2px solid #0b0d10; outline-offset: -3px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Departure Board",
+    "overview": "A run is a departures board and every finding is a boarding pass. The board ranks findings by how urgently they need a person and reranks in place when a running campaign changes them; a finding opens as a segmented pass with fixed fields, a perforated stub and a scan strip derived from its contract hash, so a forwarded copy is recognisable.\n\nThe system is flat, ruled and high contrast: ink bands, white card stock on a cool grey panel, hairline rules for structure, and exactly one alert colour. Condensed monospace carries identity, data and labels; a plain system sans carries prose, because evidence has to be read, not admired.\n\nDensity is a board's density: tight rows, tabular figures, labels above values. Quiet comes from the ruling, never from decoration.",
+    "keyCharacteristics": [
+      "One alert yellow, reserved for what needs a human or changed since you looked",
+      "Condensed Martian Mono for names, numerals, labels and code; system sans for prose",
+      "Ruled rows and vertical segment dividers instead of cards and shadows",
+      "The pass: segmented fields, a perforated tear line, a hash-derived scan strip",
+      "Light by default for daylight triage, a true dark board under the dark system theme"
+    ],
+    "rules": [
+      {
+        "name": "The Gate Change Rule",
+        "body": "Yellow means a human is needed or something changed. It is never decoration, never a button fill, never a hover state.",
+        "section": "colors"
+      },
+      {
+        "name": "The Two Voices Rule",
+        "body": "Mono speaks for identity, numbers, labels and code; sans speaks for sentences. A sentence set in mono is a costume.",
+        "section": "typography"
+      },
+      {
+        "name": "The Ruling Rule",
+        "body": "Structure comes from 1px rules and segment dividers on flat stock. No shadows, no gradients, no nested cards.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** rank findings by status (needs review, validated, confirmed, reproduced, unresolved, anomaly, ruled out) and keep ruled-out rows visible with a struck number.",
+      "**Do** print every finding with the same five numbered fields, empty ones printed as empty.",
+      "**Do** label synthetic data on every surface it appears: a dashed SAMPLE chip and a dashed notice.",
+      "**Do** set labels in Martian Mono at 87.5% width, 0.75rem, 0.06em tracking, uppercase, above the value they label.",
+      "**Do** keep row and segment structure on 1px hairlines (#c5cad0 light, #2b3139 dark)."
+    ],
+    "donts": [
+      "**Don't** use the alert yellow for anything that does not need a person or has not changed.",
+      "**Don't** add drop shadows, gradients or glass; the board is printed, not floating.",
+      "**Don't** put travel words (flight, gate, boarding) into labels; the metaphor lives in form, never in copy.",
+      "**Don't** render report strings as HTML; reports are untrusted text.",
+      "**Don't** put a small label above a heading; labels sit above data values only."
+    ]
+  }
+}

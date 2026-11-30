@@ -246,7 +246,8 @@ async def test_F08_syntax_error_reaches_bounded_repair():
     valid = invalid.replace('def test_property(x)\n', 'def test_property(x):\n')
     client = ScriptedClient([{'test_code': invalid}, {'test_code': valid}])
     result, trace = await call_with_cascade(client, Router(), 'propose', bucket(), [], parse_test)
-    assert result == valid and client.calls == 2
+    from nightshift.pipeline.propose import PREAMBLE
+    assert result == PREAMBLE + valid and client.calls == 2
 
 
 class NoExecutionSandbox:
@@ -279,7 +280,8 @@ async def test_F09_finished_work_survives_sibling_budget_exhaustion(tmp_path, mo
     monkeypatch.setattr(run_module, 'extract_targets', fake_extract)
     monkeypatch.setattr(run_module, 'propose_and_run', fake_propose)
     report = await run_nightshift(RunConfig('file:///unused', 'checkedlib', runs_dir=tmp_path,
-                                          variants_per_target=1), ScriptedClient([]), NoExecutionSandbox())
+                                          variants_per_target=1, mode='baseline'),
+                                  ScriptedClient([]), NoExecutionSandbox())
     assert report['stats']['properties_proposed'] == 1 and report['stats']['failures'] == 1, report
     assert list(tmp_path.glob('*/executions.jsonl'))
 
@@ -311,7 +313,7 @@ def test_F11_fixture_really_exhibits_its_claimed_bug(monkeypatch):
         exec(repro, {})
 
 
-@pytest.mark.parametrize('backend', ['docker', 'nebius'])
+@pytest.mark.parametrize('backend', ['docker', 'ssh', 'local'])
 def test_I01_cli_backend_is_loadable(backend):
     assert load_sandbox(backend) is not None
 

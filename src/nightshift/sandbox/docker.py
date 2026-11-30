@@ -2,16 +2,20 @@
 
 Preparation alone has network access for clone/install. No host directories, Docker
 socket, application environment or credentials are mounted into a workload container.
+A local repository (a directory or file:// URL) is streamed in as a tar archive and
+extracted by the unprivileged container user.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import shlex
+import tarfile
 import time
 import uuid
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from nightshift.sandbox.base import EnvHandle, RunResult, SandboxError, SandboxExecutor
 
@@ -29,8 +33,29 @@ CMD ["sleep", "infinity"]
 '''
 
 
+MAX_LOCAL_SOURCE_BYTES = 256 * 1024 * 1024
+
+
 class _OutputLimit(Exception):
     pass
+
+
+def _local_source(repo_url: str) -> Path | None:
+    candidate = Path(repo_url[7:]) if repo_url.startswith("file://") else Path(repo_url)
+    if repo_url.startswith("file://") or ("://" not in repo_url and candidate.is_dir()):
+        if not (candidate / ".git").exists():
+            raise SandboxError("local source must be a git checkout")
+        return candidate
+    return None
+
+
+def _tar_directory(root: Path) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        archive.add(root, arcname=".")
+    if buffer.tell() > MAX_LOCAL_SOURCE_BYTES:
+        raise SandboxError("local source is too large to stream into the sandbox")
+    return buffer.getvalue()
 
 
 class DockerSandbox(SandboxExecutor):
@@ -112,6 +137,13 @@ class DockerSandbox(SandboxExecutor):
             raise SandboxError(f"Docker {args[0]} failed: {result.output[-1500:]}")
         return result
 
+    async def check(self) -> None:
+        result = await self._command("info", "--format", "{{.ServerVersion}}", timeout_s=20)
+        if result.exit_code != 0 or result.timed_out or not result.stdout.strip():
+            where = f"the Docker engine at {self.host}" if self.host else "Docker"
+            raise SandboxError(f"{where} is not reachable. Start Docker Desktop (or your engine), wait until it reports "
+                               f"that the engine is running, then try again. Docker said: {result.output[-300:]}")
+
     async def _ensure_image(self):
         async with self._image_lock:
             if self._image_id:
@@ -157,9 +189,17 @@ class DockerSandbox(SandboxExecutor):
             if repo_url:
                 if not ref or ref.startswith("-"):
                     raise SandboxError("an explicit non-option source revision is required")
-                commands = [f"git clone --no-checkout -- {shlex.quote(repo_url)} .",
-                            f"git fetch --depth 1 origin {shlex.quote(ref)}",
-                            f"git checkout --detach FETCH_HEAD"]
+                local = _local_source(repo_url)
+                if local is not None:
+                    unpacked = await self._command("exec", "-i", name, "tar", "-x", "-f", "-", "-C", "/work",
+                                                   input_bytes=_tar_directory(local), timeout_s=600, container=name)
+                    if unpacked.exit_code != 0 or unpacked.timed_out:
+                        raise SandboxError(f"could not copy local source: {unpacked.output[-1500:]}")
+                    commands = [f"git checkout -q --detach {shlex.quote(ref)}"]
+                else:
+                    commands = [f"git clone --no-checkout -- {shlex.quote(repo_url)} .",
+                                f"git fetch --depth 1 origin {shlex.quote(ref)}",
+                                f"git checkout --detach FETCH_HEAD"]
             for cmd in [*commands, *setup_cmds]:
                 result = await self._command("exec", name, "sh", "-c", cmd, timeout_s=600, container=name)
                 if result.exit_code != 0 or result.timed_out:

@@ -17,10 +17,15 @@ from nightshift.sandbox import EnvHandle, SandboxExecutor
 TEST_TIMEOUT_S = 180.0
 
 
+# Controller-supplied imports: the comparison system should lose on testing, not on boilerplate.
+PREAMBLE = "from hypothesis import assume, example, given, settings, strategies as st\n"
+
+
 def parse_test(payload: dict) -> str:
     code = payload["test_code"]
     if not isinstance(code, str) or "def test_property" not in code or "@given" not in code:
         raise ValueError("test must define test_property decorated with @given")
+    code = PREAMBLE + code
     compile(code, "test_property.py", "exec")  # Parse failures enter the bounded repair cascade.
     return code
 

@@ -11,7 +11,7 @@ import httpx
 import pytest
 import respx
 
-from nightshift.config import Settings
+from nightshift.config import Settings, build_models
 from nightshift.llm import NemotronClient, ResponseCache
 from nightshift.pipeline import prompts
 from nightshift.pipeline.run import RunConfig, run_nightshift
@@ -112,8 +112,9 @@ def scripted_model(request: httpx.Request) -> httpx.Response:
 async def test_full_run_finds_verifies_and_reports_the_planted_bug(repo, tmp_path):
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=scripted_model)
     settings = Settings(api_key="t", budget_usd=1.0, cache_path=tmp_path / "c", runs_dir=tmp_path / "runs")
-    client = NemotronClient(settings, cache=ResponseCache(":memory:"))
-    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1)
+    client = NemotronClient(settings, cache=ResponseCache(":memory:"), models=build_models("paid"))
+    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1,
+                       mode="baseline")
 
     report = await run_nightshift(config, client, FakeSandbox())
 
@@ -159,8 +160,9 @@ async def test_bug_is_dropped_when_repro_passes_on_original_code(repo, tmp_path)
 
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=bogus_repro)
     settings = Settings(api_key="t", budget_usd=1.0, cache_path=tmp_path / "c", runs_dir=tmp_path / "runs")
-    client = NemotronClient(settings, cache=ResponseCache(":memory:"))
-    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1)
+    client = NemotronClient(settings, cache=ResponseCache(":memory:"), models=build_models("paid"))
+    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1,
+                       mode="baseline")
 
     report = await run_nightshift(config, client, FakeSandbox())
 
@@ -175,8 +177,9 @@ async def test_bug_is_dropped_when_repro_passes_on_original_code(repo, tmp_path)
 async def test_run_stops_cleanly_and_still_writes_report_when_budget_runs_out(repo, tmp_path):
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=scripted_model)
     settings = Settings(api_key="t", budget_usd=0.004, cache_path=tmp_path / "c", runs_dir=tmp_path / "runs")
-    client = NemotronClient(settings, cache=ResponseCache(":memory:"))
-    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1)
+    client = NemotronClient(settings, cache=ResponseCache(":memory:"), models=build_models("paid"))
+    config = RunConfig(repo_url=repo, package="minilib", runs_dir=tmp_path / "runs", variants_per_target=1,
+                       mode="baseline")
 
     report = await run_nightshift(config, client, FakeSandbox())
 

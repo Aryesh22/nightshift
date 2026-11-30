@@ -1,8 +1,11 @@
 """Development-only executor: runs commands in a temp directory on this machine.
 
 NOT ISOLATED: no network or filesystem sandboxing. Use it only for trusted targets
-(the stdlib, our own fixtures). Untrusted packages must go through DockerSandbox or
-the Nebius sandbox.
+(the stdlib, the bundled benchmark tasks). Untrusted packages must go through
+DockerSandbox or RemoteDockerSandbox.
+
+Commands run with the interpreter that runs Nightshift first on PATH, so `python`
+inside a campaign has the same Hypothesis/pytest install without touching others.
 """
 
 from __future__ import annotations
@@ -11,6 +14,8 @@ import asyncio
 import os
 import shlex
 import shutil
+import signal
+import sys
 import tempfile
 import time
 import uuid
@@ -24,7 +29,16 @@ SECRET_ENV_PREFIXES = ("NEBIUS_", "TAVILY_", "OPENAI_", "OPENROUTER_", "ANTHROPI
 def clean_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(SECRET_ENV_PREFIXES)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    interpreter_bin = os.path.dirname(sys.executable)
+    env["PATH"] = interpreter_bin + os.pathsep + env.get("PATH", "")
     return env
+
+
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 class UnsafeLocalSandbox(SandboxExecutor):
@@ -56,17 +70,27 @@ class UnsafeLocalSandbox(SandboxExecutor):
 
     async def run(self, env: EnvHandle, cmd: str, timeout_s: float = 120.0) -> RunResult:
         start = time.monotonic()
+        # A new session makes the shell the leader of its own process group, so a
+        # timeout kills Hypothesis workers and other descendants too. Killing only the
+        # shell would leave children holding the pipes open and hang communicate().
         proc = await asyncio.create_subprocess_shell(
             cmd, cwd=env.meta["workdir"], env=clean_env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout_s)
             timed_out = False
         except TimeoutError:
-            proc.kill()
-            out, err = await proc.communicate()
+            _kill_group(proc)
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), 10)
+            except TimeoutError:
+                out, err = b"", b"worker did not exit after SIGKILL"
             timed_out = True
+        except asyncio.CancelledError:
+            _kill_group(proc)
+            raise
         return RunResult(
             exit_code=proc.returncode if proc.returncode is not None else -1,
             stdout=out.decode(errors="replace"),

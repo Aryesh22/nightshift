@@ -222,6 +222,10 @@ __marimo__/
 # Nightshift
 .nightshift/
 runs/
-!samples/runs/
 
 *.zip
+# Impeccable design-skill working files (surfaces/ and design.json stay tracked)
+.impeccable/review/
+.impeccable/questions/
+.impeccable/config.local.json
+.claude/

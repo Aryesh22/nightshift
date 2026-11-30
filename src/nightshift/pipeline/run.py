@@ -34,9 +34,8 @@ class RunConfig:
     variants_per_target: int = 2
     runs_dir: Path = Path("runs")
     setup_cmds: tuple[str, ...] = tuple(SETUP_CMDS)
-    # Compatibility for callers predating dual-mode campaigns. The CLI explicitly
-    # selects Core by default; new API callers select mode="core" here or below.
-    mode: Literal["core", "baseline"] = "baseline"
+    # Core (contract-first) is the product; Baseline is the comparison system.
+    mode: Literal["core", "baseline"] = "core"
     airgapped: bool = False
     online_lookup: bool = False
     tavily_credits: float = 1000

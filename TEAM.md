@@ -1,3 +1,7 @@
+> **Archived (Nov 2026).** This was the plan for the Nebius x NVIDIA hackathon. The project was not
+> submitted and is now independent: models come from OpenRouter, there is no Nebius dependency, and the
+> README is the current source of truth. Kept for history.
+
 # 👥 Nightshift Team Plan (v2, Oct 20)
 
 **Deadline:** Oct 30, 2026 @ 10:00am PDT (10:30pm IST). **Our target: submit Oct 29.**

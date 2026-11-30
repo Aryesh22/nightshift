@@ -470,7 +470,7 @@ def test_unsafe_literals_and_private_retrieval_urls_are_rejected():
             public_url(value)
 
 
-def test_cli_defaults_to_core_and_legacy_api_defaults_to_baseline(tmp_path, monkeypatch):
+def test_cli_and_api_both_default_to_core(tmp_path, monkeypatch):
     from nightshift import cli
     seen = []
     class Client:
@@ -488,7 +488,7 @@ def test_cli_defaults_to_core_and_legacy_api_defaults_to_baseline(tmp_path, monk
     cli.main(['run', 'file:///unused', '--package', 'reviewlib', '--airgapped'])
     cli.main(['run', 'file:///unused', '--package', 'reviewlib', '--mode', 'baseline'])
     assert [c.mode for c in seen] == ['core', 'baseline']
-    assert seen[0].airgapped and RunConfig('file:///unused', 'reviewlib').mode == 'baseline'
+    assert seen[0].airgapped and RunConfig('file:///unused', 'reviewlib').mode == 'core'
 
 
 @respx.mock
@@ -543,3 +543,105 @@ async def test_optional_ultra_cap_refuses_before_submission(core_repo, tmp_path)
     assert payload["ultra_allowance"]["exposure_usd"] == 0
     assert any("exceeds remaining Ultra" in c["result"] for c in payload["findings"][0]["checks"])
     assert not any("Ultra" in json.loads(c.request.content)["model"] for c in route.calls)
+
+
+def test_evidence_may_cite_a_document_by_its_content_hash(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    payload = contract_payload()
+    payload["contracts"][0]["evidence"][0]["source"] = bundle.documents["README.md"].content_hash
+    contract = parse_contracts(payload, bundle, "reviewlib", 2)[0]
+    assert contract.evidence[0].source == "README.md" and contract.evidence[0].excerpt == PROMISE
+
+
+def test_formatting_drift_matches_but_stores_the_documents_verbatim_text(core_repo):
+    (core_repo / "README.md").write_text("# reviewlib\nThe codec keeps `x` intact:   `decode(encode(x))` returns x.\n")
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    payload = contract_payload()
+    payload["contracts"][0]["evidence"][0]["excerpt"] = "The codec keeps x intact: decode(encode(x)) returns x."
+    contract = parse_contracts(payload, bundle, "reviewlib", 2)[0]
+    assert contract.evidence[0].excerpt == "The codec keeps `x` intact:   `decode(encode(x))` returns x."
+    payload["contracts"][0]["evidence"][0]["excerpt"] = "The codec keeps x intact and never loses data."
+    with pytest.raises(ValueError, match="does not appear in README.md"):
+        parse_contracts(payload, bundle, "reviewlib", 2)
+
+
+def test_one_bad_contract_is_dropped_with_a_reason_instead_of_sinking_the_batch(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    good = contract_payload()["contracts"][0]
+    bad = {**good, "contract_id": "invented", "evidence": [{"source": "README.md", "excerpt": "a hallucinated promise"}]}
+    dropped = []
+    contracts = parse_contracts({"contracts": [bad, good]}, bundle, "reviewlib", 2, rejected=dropped)
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"]
+    assert len(dropped) == 1 and dropped[0].startswith("contract invented:")
+
+
+def test_baseline_tests_get_the_standard_hypothesis_imports():
+    from nightshift.pipeline.propose import PREAMBLE, parse_test
+
+    code = parse_test({"test_code": "from mylib import f\n\n@example(1)\n@given(st.integers())\ndef test_property(x):\n    assert f(x) == f(x)\n"})
+    assert code.startswith(PREAMBLE)
+    namespace = {}
+    exec(compile(code.replace("from mylib import f", "f = abs"), "t.py", "exec"), namespace)
+    namespace["test_property"]()
+
+
+async def test_adapter_without_imports_still_reaches_the_tracked_api(tmp_path):
+    from nightshift.contracts.library import BASE64_HARNESS, BASE64_ROUNDTRIP
+
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(tmp_path), "", [])
+    try:
+        no_import = Harness("def forward(x):\n    return base64.b64encode(x)\n\ndef backward(y):\n    return base64.b64decode(y)\n",
+                            BASE64_HARNESS.strategy_source)
+        outcome = await run_contract(sandbox, base, BASE64_ROUNDTRIP, no_import, max_examples=10, python=sys.executable)
+        assert outcome.kind == "passed", outcome.reason
+        assert outcome.stats["api_calls"]["base64.b64encode"] > 0
+    finally:
+        await sandbox.close(base)
+
+
+async def test_adapter_template_names_the_right_functions_and_runs(tmp_path):
+    from nightshift.contracts.library import BASE64_HARNESS, BASE64_ROUNDTRIP
+    from nightshift.pipeline.contracts_stage import adapter_template
+
+    template = adapter_template(BASE64_ROUNDTRIP)
+    assert "def forward(x):\n    return base64.b64encode(x)" in template
+    assert "def backward(x):\n    return base64.b64decode(x)" in template
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(tmp_path), "", [])
+    try:
+        outcome = await run_contract(sandbox, base, BASE64_ROUNDTRIP, Harness(template, BASE64_HARNESS.strategy_source),
+                                     max_examples=10, python=sys.executable)
+        assert outcome.kind == "passed", outcome.reason
+    finally:
+        await sandbox.close(base)
+
+
+@respx.mock
+async def test_harness_retry_feedback_names_the_audit_problems(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import generate_harness
+
+    seen = []
+
+    def wrong_family(request):
+        body = json.loads(request.content)
+        seen.append(json.loads(body["messages"][1]["content"]))
+        payload = {"adapter_source": "def call_a(x):\n    return reviewlib.encode(x)\ndef call_b(x):\n    return reviewlib.decode(x)\n",
+                   "strategy_source": STRATEGY, "control_input": repr("ok")}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=wrong_family)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        approved, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert approved is None
+    assert "missing top-level function `forward`" in feedback
+    assert seen[0]["required_functions"]["adapter"] == ["forward", "backward"]
+    assert "def forward(x):" in seen[0]["adapter_template"]

@@ -1,0 +1,251 @@
+/* Nightshift shared world: the board and the pass. Used by the viewer and the public site. */
+
+@font-face {
+  font-family: "Martian Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+  src: url("fonts/martian-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
+    U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Martian Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+  src: url("fonts/martian-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+  color-scheme: light;
+  --ink: #0b0d10;
+  --slate: #1c2127;
+  --steel: #555b63;
+  --panel: #e6e8eb;
+  --stock: #ffffff;
+  --rule: #c5cad0;
+  --rule-strong: #8d939a;
+  --text: #0b0d10;
+  --text-soft: #3b4148;
+  --alert: #ffd400;
+  --alert-ink: #0b0d10;
+  --alert-wash: #fff4b8;
+  --band: #0b0d10;
+  --band-text: #f3f4f6;
+  --band-soft: #a8afb7;
+  --code-ground: #14181d;
+  --code-text: #e6e9ed;
+  --code-soft: #9aa3ad;
+  --focus: #0b0d10;
+  --selection: #ffe766;
+  --pass-stock: #ffffff;
+  --pass-ink: #0b0d10;
+
+  --mono: "Martian Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --code: "Martian Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --step--1: 0.75rem;
+  --step-0: 0.875rem;
+  --step-1: 1rem;
+  --step-2: 1.25rem;
+  --step-3: 1.75rem;
+  --step-4: clamp(2.25rem, 1.4rem + 3.2vw, 4rem);
+  --step-5: clamp(2.75rem, 1.2rem + 5.6vw, 6rem);
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4.5rem;
+
+  --radius: 6px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --panel: #0b0d10;
+  --stock: #161a1f;
+  --rule: #2b3139;
+  --rule-strong: #4a525c;
+  --text: #eef0f2;
+  --text-soft: #b9c0c8;
+  --steel: #9aa2ab;
+  --alert-wash: #3a3410;
+  --band: #000000;
+  --code-ground: #0f1216;
+  --focus: #ffd400;
+  --selection: #6b5a00;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --panel: #0b0d10;
+    --stock: #161a1f;
+    --rule: #2b3139;
+    --rule-strong: #4a525c;
+    --text: #eef0f2;
+    --text-soft: #b9c0c8;
+    --steel: #9aa2ab;
+    --alert-wash: #3a3410;
+    --band: #000000;
+    --code-ground: #0f1216;
+    --focus: #ffd400;
+    --selection: #6b5a00;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: var(--step-1);
+  line-height: 1.5;
+  caret-color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: var(--selection);
+  color: var(--text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+* {
+  scrollbar-color: var(--rule-strong) transparent;
+  scrollbar-width: thin;
+}
+
+/* Field label: the board's small mono caps. Labels data, never sits above a heading. */
+.label {
+  font-family: var(--mono);
+  font-stretch: 87.5%;
+  font-size: var(--step--1);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--steel);
+}
+
+.mono {
+  font-family: var(--mono);
+  font-stretch: 87.5%;
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.icon {
+  width: 1.25em;
+  height: 1.25em;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Status chips: one vocabulary across board, pass, site. */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-stretch: 87.5%;
+  font-size: var(--step--1);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.chip[data-status="ai_reviewed"] {
+  background: var(--alert);
+  border-color: var(--alert);
+  color: var(--alert-ink);
+}
+
+.chip[data-status="human_validated"],
+.chip[data-status="maintainer_confirmed"] {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--stock);
+}
+
+.chip[data-status="unresolved"],
+.chip[data-status="reproducible"] {
+  color: var(--text);
+}
+
+.chip[data-status="raw_anomaly"] {
+  color: var(--text-soft);
+  border-style: dashed;
+}
+
+.chip[data-status="rejected"] {
+  color: var(--steel);
+}
+
+.chip[data-tone="sample"] {
+  color: var(--text);
+  border-style: dashed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

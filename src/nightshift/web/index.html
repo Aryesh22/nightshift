@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nightshift report viewer</title>
+  <meta name="description" content="Findings, evidence and refutation checks from Nightshift campaigns.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/martian-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="viewer.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#app">Skip to the report</a>
+  <header class="band">
+    <a class="brand" href="#/" aria-label="Nightshift, all runs">
+      <svg class="brand-mark" viewBox="0 0 28 20" aria-hidden="true">
+        <rect x="0" y="0" width="3" height="20"/><rect x="5" y="0" width="1.5" height="20"/>
+        <rect x="8.5" y="0" width="4" height="20"/><rect x="14.5" y="0" width="1.5" height="20"/>
+        <rect x="18" y="0" width="2.5" height="20"/><rect x="22.5" y="0" width="1.5" height="20"/>
+        <rect x="26" y="0" width="2" height="20"/>
+      </svg>
+      <span class="brand-name">Nightshift</span>
+    </a>
+    <span class="band-sub">Report viewer</span>
+    <span class="band-spacer"></span>
+    <span class="live-badge" id="live-badge" hidden title="Watching the runs directory for changes"><span class="live-dot" aria-hidden="true"></span><span class="live-text">Watching runs</span></span>
+    <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false"></button>
+  </header>
+  <div class="shell">
+    <nav class="rail" id="rail" aria-label="Runs"></nav>
+    <main class="stage" id="app" tabindex="-1">
+      <p class="loading mono">Loading reports…</p>
+    </main>
+  </div>
+</body>
+</html>

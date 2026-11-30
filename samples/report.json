@@ -1,5 +1,5 @@
 {
-  "run_id": "FAKE-2026-10-23-fakelib",
+  "run_id": "sample-fakelib-core",
   "library": {
     "name": "fakelib",
     "version": "1.4.2",
@@ -32,7 +32,7 @@
         "status": "explicit",
         "evidence": [
           {
-            "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.decode",
+            "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.decode",
             "excerpt": "decode() is the exact inverse of encode().",
             "retrieved": "live 2026-10-23T02:14:00Z",
             "content_hash": "sha256:dc4063656bebb728fd864d418242df5ba1df435851f313ffc126c6363e8baf8f"
@@ -131,7 +131,7 @@
         "status": "explicit",
         "evidence": [
           {
-            "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.slugify_fast",
+            "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.slugify_fast",
             "excerpt": "A faster drop-in replacement for slugify().",
             "retrieved": "live 2026-10-23T02:15:00Z",
             "content_hash": "sha256:49e67ab321eae757b39597fd372e9e5be3754e80b64d4cb0c61c0415d70a29a4"
@@ -216,7 +216,7 @@
         "status": "inferred",
         "evidence": [
           {
-            "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.merge",
+            "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.merge",
             "excerpt": "Merging is order-independent for list values.",
             "retrieved": "cache 2026-10-23T02:15:00Z",
             "content_hash": "sha256:ec1ad0bfbfadbd64c1fff10bb57b14ca0ddca73cd1a2078dce6d1a36e1737e09"
@@ -287,7 +287,7 @@
         "status": "explicit",
         "evidence": [
           {
-            "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.parse_range",
+            "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.parse_range",
             "excerpt": "parse_range(r) expects a non-empty range string.",
             "retrieved": "live 2026-10-23T02:16:00Z",
             "content_hash": "sha256:dc1af4de6f16af176d55cf2043105634da0a2c8d422577c993504151002245c8"
@@ -349,7 +349,7 @@
   "mode": "core",
   "retrieval_receipts": [
     {
-      "url": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.decode",
+      "url": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.decode",
       "retrieved_at": "2026-10-23T02:14:00Z",
       "content_hash": "sha256:0c3008a9e63a5975a9d04e1747ddb01e67b8696541a1aebb337d00dc595c6a74",
       "excerpt": "decode() is the exact inverse of encode().",
@@ -397,7 +397,7 @@
       "version_match": false
     },
     {
-      "url": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.parse_range",
+      "url": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.parse_range",
       "retrieved_at": "2026-10-23T02:16:00Z",
       "content_hash": "sha256:bcd78ff0c1c18a147388d3f0ec2da9305d43a7f7a563de375a97335a9933f55c",
       "excerpt": "parse_range(r) expects a non-empty range string.",
@@ -423,7 +423,7 @@
       "status": "explicit",
       "evidence": [
         {
-          "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.decode",
+          "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.decode",
           "excerpt": "decode() is the exact inverse of encode().",
           "retrieved": "live 2026-10-23T02:14:00Z",
           "content_hash": "sha256:dc4063656bebb728fd864d418242df5ba1df435851f313ffc126c6363e8baf8f"
@@ -439,7 +439,7 @@
       "status": "explicit",
       "evidence": [
         {
-          "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.slugify_fast",
+          "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.slugify_fast",
           "excerpt": "A faster drop-in replacement for slugify().",
           "retrieved": "live 2026-10-23T02:15:00Z",
           "content_hash": "sha256:49e67ab321eae757b39597fd372e9e5be3754e80b64d4cb0c61c0415d70a29a4"
@@ -455,7 +455,7 @@
       "status": "inferred",
       "evidence": [
         {
-          "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.merge",
+          "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.merge",
           "excerpt": "Merging is order-independent for list values.",
           "retrieved": "cache 2026-10-23T02:15:00Z",
           "content_hash": "sha256:ec1ad0bfbfadbd64c1fff10bb57b14ca0ddca73cd1a2078dce6d1a36e1737e09"
@@ -471,7 +471,7 @@
       "status": "explicit",
       "evidence": [
         {
-          "source": "https://fakelib.readthedocs.io/en/1.4.2/api.html#fakelib.parse_range",
+          "source": "https://docs.example.org/fakelib/1.4.2/api.html#fakelib.parse_range",
           "excerpt": "parse_range(r) expects a non-empty range string.",
           "retrieved": "live 2026-10-23T02:16:00Z",
           "content_hash": "sha256:dc1af4de6f16af176d55cf2043105634da0a2c8d422577c993504151002245c8"
@@ -487,6 +487,9 @@
     "rejected": 1
   },
   "cost_per_validated_finding": 0.87,
+  "synthetic": true,
+  "stopped_reason": null,
+  "airgapped": false,
   "tavily_ledger": {
     "limit": 1000.0,
     "used": 23.0,

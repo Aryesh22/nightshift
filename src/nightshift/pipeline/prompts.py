@@ -56,6 +56,7 @@ You write one Hypothesis property-based test for a Python function. Rules:
 - For error contracts, catch only the documented exception; let anything else fail.
 - Import the target exactly as `qualname` says. Only use the standard library, hypothesis,
   and the library under test. Name the test function `test_property`.
+- Decorators go above the function: @example lines, then @settings, then @given, then `def`.
 
 Reply with JSON only: {"test_code": "<complete python file>"}"""
 

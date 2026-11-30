@@ -1,0 +1,130 @@
+{
+  "run_id": "sample-quillparse-budget-stop",
+  "library": {
+    "name": "quillparse",
+    "version": "0.9.0",
+    "repo": "https://github.com/example/quillparse"
+  },
+  "stats": {
+    "contracts": 1,
+    "campaigns": 4,
+    "infra_failures": 1,
+    "cost_usd": 0.2496,
+    "tavily_credits": 0,
+    "human_review_minutes": 0.0
+  },
+  "cost_by_model": {
+    "lightning": 0.05,
+    "super": 0.1996
+  },
+  "findings": [
+    {
+      "id": "f1",
+      "title": "render(tokenize(text)) loses a trailing backslash",
+      "status": "unresolved",
+      "contract": {
+        "contract_id": "quillparse.tokens.roundtrip",
+        "version": 1,
+        "hash": "sha256:cb02f0b5ac0d5edf75c6cce3372bb6ee5664fb8513667c73ba44f5871f527877",
+        "family": "roundtrip",
+        "claim": "For any list of tokens produced by tokenize(), render(tokens) reproduces the input text.",
+        "status": "explicit",
+        "evidence": [
+          {
+            "source": "https://docs.example.org/quillparse/0.9.0/reference.html#quillparse.render",
+            "excerpt": "render() is the inverse of tokenize(): render(tokenize(text)) == text.",
+            "retrieved": "pinned repository",
+            "content_hash": "sha256:d59ccf8d9a0416423733a721e8e0bb98d0de307f7a70ff8d9d37f8898d2d8fee"
+          }
+        ]
+      },
+      "repro": "from quillparse import render, tokenize\ntext = 'path\\\\'\nassert render(tokenize(text)) == text\n",
+      "actual": "'path'",
+      "expected": "'path\\\\'",
+      "traceback": "",
+      "control": "",
+      "replays_passed": 3,
+      "replays_attempted": 3,
+      "checks": [
+        {
+          "question": "Does the same frozen violation replay in three fresh processes?",
+          "tool": "fresh_process_replay",
+          "result": "[{\"matched\": true}, {\"matched\": true}, {\"matched\": true}]",
+          "effect": "supports"
+        },
+        {
+          "question": "Does a documented normal input work in this environment?",
+          "tool": "run_control_input",
+          "result": "{\"input\": \"'plain text'\", \"kind\": \"passed\"}",
+          "effect": "supports"
+        }
+      ],
+      "known_behaviour": null,
+      "uncertainty": "budget: call needs up to $0.0031 but only $0.0004 of $0.25 remains",
+      "rejection_reason": null,
+      "root_cause": null,
+      "patch_diff": null,
+      "patch_validation": null,
+      "cost_usd": 0.21,
+      "route_trace": [
+        {
+          "stage": "contract",
+          "model": "lightning",
+          "thinking": 0,
+          "cost_usd": 0.02,
+          "cached": false,
+          "escalation_reason": null
+        },
+        {
+          "stage": "strategy",
+          "model": "lightning",
+          "thinking": 0,
+          "cost_usd": 0.03,
+          "cached": false,
+          "escalation_reason": null
+        },
+        {
+          "stage": "adapter_review",
+          "model": "super",
+          "thinking": 512,
+          "cost_usd": 0.06,
+          "cached": false,
+          "escalation_reason": null
+        },
+        {
+          "stage": "investigate",
+          "model": "super",
+          "thinking": 512,
+          "cost_usd": 0.1,
+          "cached": false,
+          "escalation_reason": null
+        }
+      ]
+    }
+  ],
+  "mode": "core",
+  "contracts": [
+    {
+      "contract_id": "quillparse.tokens.roundtrip",
+      "package": "quillparse",
+      "package_revision": "0.9.0",
+      "family": "roundtrip",
+      "apis": [
+        "quillparse.tokenize",
+        "quillparse.render"
+      ],
+      "claim": "For any list of tokens produced by tokenize(), render(tokens) reproduces the input text.",
+      "status": "explicit",
+      "version": 1,
+      "hash": "sha256:cb02f0b5ac0d5edf75c6cce3372bb6ee5664fb8513667c73ba44f5871f527877"
+    }
+  ],
+  "schema_version": 1,
+  "status_counts": {
+    "unresolved": 1
+  },
+  "cost_per_validated_finding": null,
+  "synthetic": true,
+  "stopped_reason": "budget: call needs up to $0.0031 but only $0.0004 of $0.25 remains",
+  "airgapped": true
+}

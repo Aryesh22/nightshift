@@ -1,0 +1,46 @@
+{
+  "runs": [
+    {
+      "id": "sample/sample-fakelib-core",
+      "run_id": "sample-fakelib-core",
+      "source": "sample",
+      "library": {
+        "name": "fakelib",
+        "version": "1.4.2"
+      },
+      "mode": "core",
+      "synthetic": true,
+      "status_counts": {
+        "human_validated": 1,
+        "ai_reviewed": 1,
+        "unresolved": 1,
+        "rejected": 1
+      },
+      "findings": 4,
+      "cost_usd": 0.87,
+      "stopped_reason": null,
+      "mtime": 0,
+      "file": "sample-fakelib-core.json"
+    },
+    {
+      "id": "sample/sample-quillparse-budget-stop",
+      "run_id": "sample-quillparse-budget-stop",
+      "source": "sample",
+      "library": {
+        "name": "quillparse",
+        "version": "0.9.0"
+      },
+      "mode": "core",
+      "synthetic": true,
+      "status_counts": {
+        "unresolved": 1
+      },
+      "findings": 1,
+      "cost_usd": 0.2496,
+      "stopped_reason": "budget: call needs up to $0.0031 but only $0.0004 of $0.25 remains",
+      "mtime": 0,
+      "file": "sample-quillparse-budget-stop.json"
+    }
+  ],
+  "live": false
+}

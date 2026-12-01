@@ -1,4 +1,4 @@
-"""Async client for NVIDIA Nemotron models served by OpenRouter (OpenAI-compatible API).
+"""Async client for NVIDIA Nemotron models served by OpenRouter or NVIDIA (OpenAI-compatible API).
 
 Every call goes through the response cache and the hard budget. The `thinking`
 argument is the router's knob: 0 disables reasoning, N > 0 enables it and allows up
@@ -26,7 +26,7 @@ JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
 class RateLimited(RuntimeError):
-    """OpenRouter refused the request for rate or quota reasons; the message is OpenRouter's own."""
+    """The provider refused the request for rate or quota reasons; the message is the provider's own."""
 
 
 def _provider_message(response: httpx.Response) -> str:
@@ -57,7 +57,7 @@ def _reset_time(response: httpx.Response) -> str:
 
 
 class ProviderError(RuntimeError):
-    """OpenRouter returned HTTP 200 with an error object instead of a completion."""
+    """The provider returned HTTP 200 with an error object instead of a completion."""
 
     def __init__(self, code: object, message: str):
         super().__init__(f"provider error {code}: {message}")
@@ -235,9 +235,13 @@ class NemotronClient:
                         if daily or retry == retries:
                             resets = _reset_time(exc.response)
                             hint = f" Resets at {resets}." if resets else ""
-                            if daily and "credit" not in detail.lower():
+                            if spec.provider == "openrouter" and daily and "credit" not in detail.lower():
                                 hint += " Add credits on OpenRouter for a higher allowance, or set NIGHTSHIFT_MODEL_PROFILE=paid."
-                            raise RateLimited(f"OpenRouter rate limit (HTTP 429): {detail or 'no detail'}.{hint}") from exc
+                            elif spec.provider == "nvidia":
+                                hint += (" NVIDIA's free endpoints are rate limited per account (about 40 requests/minute"
+                                         " is commonly reported); wait and retry, or use another profile.")
+                            raise RateLimited(f"{spec.provider_name} rate limit (HTTP 429): "
+                                              f"{detail or 'no detail'}.{hint}") from exc
                     if status not in RETRYABLE_STATUS or retry == retries:
                         raise
                     wait_s = retry_after_seconds(exc.response) or (min(15 * 2**retry, 60) if status == 429 else 0)

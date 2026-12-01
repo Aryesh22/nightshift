@@ -1,12 +1,13 @@
-"""Check the configured OpenRouter models before spending anything.
+"""Check the configured models (OpenRouter or NVIDIA, per the profile) before spending anything.
 
 Usage:
   uv run python scripts/check_models.py          # catalog check only (no key needed)
   uv run python scripts/check_models.py --ping   # also send one tiny request per model
 
-The catalog check confirms every configured model ID still exists on OpenRouter and
-compares its live price with the table in nightshift/config.py, which drives the
-budget cap. --ping sends one short prompt per model with reasoning off and on.
+The catalog check confirms every configured model ID still exists at the active provider
+and, for OpenRouter, compares its live price with the table in nightshift/config.py, which
+drives the budget cap (NVIDIA's catalog lists no prices; its trial API is free).
+--ping sends one short prompt per model with reasoning off and on.
 """
 
 from __future__ import annotations

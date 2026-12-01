@@ -204,7 +204,9 @@ def test_run_evaluation_cli_requires_a_task_source_and_a_key(monkeypatch):
         main([])
     monkeypatch.setattr("nightshift.config.Settings.from_env",
                         classmethod(lambda cls: cls("", 1.0, Path("c"), Path("r"))))
-    with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
+    from nightshift.config import API_KEY_ENV  # OPENROUTER_API_KEY or NVIDIA_API_KEY, per the active profile
+
+    with pytest.raises(SystemExit, match=API_KEY_ENV):
         main(["--fixtures", "--tasks", "toycodec"])
     with pytest.raises(SystemExit, match="unknown task"):
         main(["--fixtures", "--tasks", "nope"])
@@ -213,7 +215,7 @@ def test_run_evaluation_cli_requires_a_task_source_and_a_key(monkeypatch):
 def _scripted_toycodec_model(request):
     """Plays the Core roles for toycodec; any Baseline prompt is refused like an outage."""
     from nightshift.pipeline.contracts_stage import ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, HARNESS_SYSTEM
-    from nightshift.pipeline.investigator import INVESTIGATE_SYSTEM
+    from nightshift.pipeline.investigator import INVESTIGATE_PREAMBLE
 
     body = json.loads(request.content)
     system = body["messages"][0]["content"]
@@ -231,7 +233,7 @@ def _scripted_toycodec_model(request):
                    "control_input": "{'a': 'b'}"}
     elif system == ADAPTER_REVIEW_SYSTEM:
         payload = {"approved": True, "reason": "direct calls to the declared pair"}
-    elif system == INVESTIGATE_SYSTEM:
+    elif system.startswith(INVESTIGATE_PREAMBLE):
         initial = json.loads(body["messages"][1]["content"])
         turn = sum(m["role"] == "assistant" for m in body["messages"])
         actions = [

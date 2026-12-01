@@ -152,7 +152,7 @@ async def run_core(config, client, sandbox, *, tavily=None):
                     traces.extend(strategy_trace)
                     if approved is None:
                         row.update(kind="harness_rejected", reason=feedback)
-                        report.stats.infra_failures += 1
+                        report.stats.harness_rejections += 1
                         checkpoint()
                         continue
                     approvals.append(approved.approval)

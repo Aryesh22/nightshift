@@ -144,6 +144,36 @@ def test_unknown_paid_model_requires_explicit_prices(monkeypatch):
     assert build_models("paid")["super"].output_price == 0.5
 
 
+def test_nvidia_profile_uses_nvidias_endpoint_at_no_cost():
+    models = build_models("nvidia")
+    assert set(models) == {"lightning", "super", "ultra"}
+    for spec in models.values():
+        assert spec.provider == "nvidia" and spec.provider_name == "NVIDIA"
+        assert spec.base_url.startswith("https://integrate.api.nvidia.com/v1")
+        assert spec.model_id.startswith("nvidia/nemotron") and not spec.model_id.endswith(":free")
+        assert spec.is_free
+    # Same model ID as OpenRouter's paid Ultra, but priced by provider, not by ID.
+    paid_ultra = build_models("paid")["ultra"]
+    assert paid_ultra.model_id == models["ultra"].model_id and not paid_ultra.is_free
+    assert paid_ultra.provider == "openrouter"
+
+
+@respx.mock
+async def test_nvidia_rate_limit_names_nvidia_without_openrouter_advice(tmp_path, monkeypatch):
+    from nightshift.llm.client import RateLimited
+
+    monkeypatch.setattr("nightshift.llm.client.asyncio.sleep", _no_sleep)
+    nvidia = build_models("nvidia")
+    settings = Settings(api_key="t", budget_usd=0.0, cache_path=tmp_path / "c", runs_dir=tmp_path)
+    client = NemotronClient(settings, cache=ResponseCache(":memory:"), models=nvidia, max_retries=1)
+    route = respx.post(nvidia["lightning"].base_url.rstrip("/") + "/chat/completions").mock(
+        return_value=httpx.Response(429, json={"status": 429, "title": "Too Many Requests"}))
+    with pytest.raises(RateLimited, match=r"^NVIDIA rate limit \(HTTP 429\).*40 requests/minute") as info:
+        await client.chat("lightning", [{"role": "user", "content": "q"}], stage="s")
+    assert "OpenRouter" not in str(info.value)
+    assert route.call_count == 2
+
+
 @respx.mock
 async def test_prefers_openrouter_reported_cost(client):
     body = completion("ok")

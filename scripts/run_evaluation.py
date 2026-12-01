@@ -7,8 +7,9 @@ Usage:
   # Your own task manifest:
   uv run python scripts/run_evaluation.py --manifest tasks.json --sandbox docker
 
-Both need OPENROUTER_API_KEY. With the default free model profile the spend is $0,
-but OpenRouter's free-tier request limits can stop a run early; the report records why.
+Both need the API key for the active model profile: OPENROUTER_API_KEY for the free and
+paid profiles, NVIDIA_API_KEY for the nvidia profile. The free and nvidia profiles cost
+$0, but their request limits can stop a run early; the report records why.
 Every invocation writes to a fresh directory with its own LLM cache, so costs are real.
 """
 
@@ -58,7 +59,7 @@ def get_sandbox(name: str):
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    from nightshift.config import API_KEY_ENV, PROFILE, Settings
+    from nightshift.config import API_KEY_ENV, PROFILE, PROVIDER_NAME, Settings
     from nightshift.eval import load_manifest, run_paired_evaluation
     from nightshift.llm import Budget, NemotronClient, ResponseCache
 
@@ -77,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings.from_env()
     if not settings.api_key:
-        sys.exit(f"{API_KEY_ENV} is not set. Copy .env.example to .env and add your OpenRouter key.")
+        sys.exit(f"{API_KEY_ENV} is not set. Copy .env.example to .env and add your {PROVIDER_NAME} key.")
 
     sandbox = get_sandbox(args.sandbox)
     from nightshift.cli import ensure_sandbox_ready
@@ -89,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     budget = Budget(args.budget if args.budget is not None else settings.budget_usd)
     client = NemotronClient(settings, budget=budget, cache=ResponseCache(out_dir / "llm_cache.sqlite3"))
     name = json.loads(manifest_path.read_text()).get("name", manifest_path.stem) if manifest_path.suffix == ".json" else manifest_path.stem
-    print(f"model profile: {PROFILE} | sandbox: {args.sandbox} | tasks: {', '.join(t.task_id for t in tasks)}",
+    print(f"model profile: {PROFILE} ({PROVIDER_NAME}) | sandbox: {args.sandbox} | tasks: {', '.join(t.task_id for t in tasks)}",
           file=sys.stderr)
 
     async def go():

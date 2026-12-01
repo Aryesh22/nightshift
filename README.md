@@ -8,7 +8,8 @@ through replays and an investigator that is allowed to answer *ruled out* or *un
 What survives is a finding you can hand to a maintainer: the documentation it contradicts,
 a reduced repro, the checks that tried to explain it away, and what it cost.
 
-It uses NVIDIA Nemotron models through [OpenRouter](https://openrouter.ai), free tier by default.
+It uses NVIDIA Nemotron models through [OpenRouter](https://openrouter.ai) (free tier by default)
+or directly from NVIDIA's hosted API at [build.nvidia.com](https://build.nvidia.com).
 
 ## Status
 
@@ -55,8 +56,8 @@ equivalent pairs (`fast(x) == reference(x)`), over acyclic built-in Python value
 git clone https://github.com/jatin-encrypted/nightshift
 cd nightshift
 uv sync
-cp .env.example .env      # add OPENROUTER_API_KEY (https://openrouter.ai/keys)
-uv run python scripts/check_models.py          # confirms the model IDs and prices still match OpenRouter
+cp .env.example .env      # add OPENROUTER_API_KEY (https://openrouter.ai/keys), or NVIDIA_API_KEY for the nvidia profile
+uv run python scripts/check_models.py          # confirms the model IDs (and OpenRouter prices) still match the provider
 uv run python scripts/check_models.py --ping   # optional: one tiny request per model
 ```
 
@@ -79,6 +80,18 @@ Nemotron 3.5 Super VL for that role.
   of requests and can stop on HTTP 429; the report records where it stopped.
 - **paid** enforces `NIGHTSHIFT_BUDGET_USD` (default $2.00) before every request, using
   OpenRouter's reported cost when it is returned.
+- **nvidia** calls the same Nemotron models on NVIDIA's own hosted API
+  (`https://integrate.api.nvidia.com/v1`) with `NVIDIA_API_KEY` from
+  [build.nvidia.com](https://build.nvidia.com). It costs nothing and is rate limited per
+  account; NVIDIA does not publish the limit (about 40 requests/minute is commonly reported).
+  NVIDIA's trial terms allow internal testing and evaluation, not production use, and let
+  NVIDIA use prompts and outputs to improve its products, so do not point it at private code.
+
+| Role | `nvidia` profile model |
+|---|---|
+| Lightning | `nvidia/nemotron-3.5-lightning-30b-a3b` |
+| Super | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| Ultra | `nvidia/nemotron-3-ultra-550b-a55b` |
 
 Model IDs can be overridden (`NIGHTSHIFT_SUPER_MODEL=...`); a model outside the built-in
 price table also needs `NIGHTSHIFT_SUPER_PRICES="in,out"` so the budget cap stays real.
@@ -151,7 +164,7 @@ with the synthetic samples. Upload `dist/site/` to any static host.
 ```
 src/nightshift/
   cli.py               nightshift run | serve
-  config.py            OpenRouter model profiles, prices, settings
+  config.py            model profiles (OpenRouter, NVIDIA), prices, settings
   llm/                 client with pre-reserved budget, response cache
   contracts/           contract model, harness audit, test renderer, outcome classifier
   pipeline/            core.py (contract-first campaign), run.py (baseline), investigator, triage

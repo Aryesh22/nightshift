@@ -255,6 +255,8 @@ export function renderRunHeader(report, entry = {}) {
     ["Contracts", stats.contracts ?? "—"],
     ["Campaigns", stats.campaigns ?? stats.attempted_campaigns ?? "—"],
     ["Infra failures", stats.infra_failures ?? 0],
+    // Older reports counted rejected harnesses under infra failures and lack this field.
+    ...(stats.harness_rejections !== undefined ? [["Harnesses rejected", stats.harness_rejections]] : []),
     ["Spent", limit !== undefined ? `${money(spent)} / ${money(limit)}` : money(spent)],
     ["Retrieval", report.airgapped ? "air-gapped" : `${stats.tavily_credits ?? 0} credits`],
   ];

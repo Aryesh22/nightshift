@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from nightshift.config import API_KEY_ENV, PROFILE, Settings
+from nightshift.config import API_KEY_ENV, PROFILE, PROVIDER_NAME, Settings
 from nightshift.llm import Budget, NemotronClient
 from nightshift.pipeline.run import RunConfig, run_nightshift
 from nightshift.sandbox import SandboxError
@@ -44,7 +44,7 @@ def ensure_sandbox_ready(sandbox) -> None:
 def _run(args: argparse.Namespace) -> None:
     settings = Settings.from_env()
     if not settings.api_key:
-        sys.exit(f"{API_KEY_ENV} is not set. Copy .env.example to .env and add your OpenRouter key.")
+        sys.exit(f"{API_KEY_ENV} is not set. Copy .env.example to .env and add your {PROVIDER_NAME} key.")
     sandbox = load_sandbox(args.sandbox)
     ensure_sandbox_ready(sandbox)
     budget = Budget(args.budget if args.budget is not None else settings.budget_usd)
@@ -73,7 +73,7 @@ def _run(args: argparse.Namespace) -> None:
         finally:
             await client.aclose()
 
-    print(f"model profile: {PROFILE} (OpenRouter)", file=sys.stderr)
+    print(f"model profile: {PROFILE} ({PROVIDER_NAME})", file=sys.stderr)
     report = asyncio.run(go())
     print(json.dumps(report["stats"], indent=2))
     if report.get("stopped_reason"):

@@ -21,7 +21,9 @@ from nightshift.pipeline.contracts_stage import (
     ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
     build_documentation, literal_value, parse_contracts, retrieve_documentation,
 )
-from nightshift.pipeline.investigator import INVESTIGATE_SYSTEM, RefutationTools, investigate_candidate
+from nightshift.pipeline.investigator import (
+    CAP_REACHED, INVESTIGATE_PREAMBLE, MAX_TOOL_CALLS, RefutationTools, investigate_candidate,
+)
 from nightshift.pipeline.read import source_revision
 from nightshift.pipeline.run import RunConfig, run_nightshift
 from nightshift.report import Report
@@ -65,11 +67,12 @@ def contract_payload(source="README.md"):
 
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
-                 ultra_unavailable=False, decorated_keys=False, review_rejects=False):
+                 ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None):
         self.calls, self.contexts = [], []
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
         self.decorated_keys, self.review_rejects = decorated_keys, review_rejects
+        self.at_cap = at_cap  # None, "heeds" or "ignores": keep requesting tools past the call cap
         self.strategy_calls = 0
 
     def __call__(self, request):
@@ -90,7 +93,7 @@ class ScriptedCore:
             payload = ({"approved": False, "reason": "The strategy generates values outside the contract domain."}
                        if self.review_rejects else
                        {"approved": True, "reason": "Direct declared calls preserve their inputs/results; immutable claim."})
-        elif system == INVESTIGATE_SYSTEM:
+        elif system.startswith(INVESTIGATE_PREAMBLE):
             initial = json.loads(body["messages"][1]["content"])
             turns = sum(m["role"] == "assistant" for m in body["messages"])
             actions = [
@@ -103,7 +106,10 @@ class ScriptedCore:
                 {"tool": "search_known_issues_tavily", "arguments": {"candidate_id": initial["candidate_id"], "terms": "backslash information loss"},
                  "question": "Is the behavior documented in an existing issue or release note?"},
             ]
-            if turns < len(actions) and not self.no_tools:
+            reminded = any(m["role"] == "user" and CAP_REACHED in m["content"] for m in body["messages"][2:])
+            if self.at_cap and not (self.at_cap == "heeds" and reminded):
+                payload = actions[turns % 3]  # cycles; never the disabled search tool
+            elif turns < len(actions) and not self.no_tools:
                 payload = actions[turns]
             else:
                 payload = {"verdict": self.decision, "reason": "Decision cites the recorded control, pinned docs and replays.",
@@ -277,9 +283,41 @@ async def test_investigator_repairs_decorated_action_keys(core_repo, tmp_path):
         await client.aclose()
     assert payload["stopped_reason"] is None, payload["errors"]
     assert payload["findings"][0]["status"] == "ai_reviewed"
-    final = [c for c in script.contexts if c[0]["content"] == INVESTIGATE_SYSTEM][-1]
+    final = [c for c in script.contexts if c[0]["content"].startswith(INVESTIGATE_PREAMBLE)][-1]
     echoed = [json.loads(m["content"]) for m in final if m["role"] == "assistant"]
     assert len(echoed) == 4 and all(set(e) == {"tool", "arguments", "question"} for e in echoed)
+
+
+@respx.mock
+@pytest.mark.parametrize("behaviour, status", [("heeds", "ai_reviewed"), ("ignores", "unresolved")])
+async def test_investigator_is_asked_for_a_verdict_once_at_the_call_cap(core_repo, tmp_path, behaviour, status):
+    script = ScriptedCore(at_cap=behaviour)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    assert payload["findings"][0]["status"] == status
+    contexts = [c for c in script.contexts if c[0]["content"].startswith(INVESTIGATE_PREAMBLE)]
+    assert len(contexts) == MAX_TOOL_CALLS + 2  # six tools, one request past the cap, then the last chance
+    assert "search_known_issues_tavily" not in contexts[0][0]["content"]  # lookup is off in this campaign
+    assert sum(CAP_REACHED in m["content"] for m in contexts[-1] if m["role"] == "user") == 1
+    investigation = json.loads((tmp_path / "runs" / payload["run_id"] / "investigations/f1.json").read_text())
+    assert investigation["calls"] == MAX_TOOL_CALLS
+    if behaviour == "ignores":
+        assert investigation["reason"] == "investigation tool/model-turn budget exhausted"
+
+
+def test_investigator_prompt_lists_known_issue_search_only_when_it_can_run():
+    from nightshift.pipeline.investigator import investigate_system
+
+    on, off = investigate_system(True), investigate_system(False)
+    assert on.startswith(INVESTIGATE_PREAMBLE) and off.startswith(INVESTIGATE_PREAMBLE)
+    assert "search_known_issues_tavily" in on and "2 known-issue searches" in on
+    assert "search_known_issues_tavily" not in off and "known-issue" not in off
+    assert all("already replayed" in p and "calls_remaining" in p for p in (on, off))
 
 
 def test_normalize_action_repairs_key_spelling_only():
@@ -299,6 +337,7 @@ async def test_unknown_investigator_tool_tells_the_model_the_expected_shape():
     assert result["error"] == "ValueError" and result["submitted"] is False
     assert '"tool"' in result["message"] and "inspect_doc_and_source" in result["message"]
     assert tools.result.calls == 1  # a rejected call still uses the call cap
+    assert response["calls_remaining"] == MAX_TOOL_CALLS - 1
 
 
 @respx.mock

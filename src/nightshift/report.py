@@ -101,6 +101,7 @@ class Stats:
     contracts: int = 0
     campaigns: int = 0
     infra_failures: int = 0  # timeouts, setup errors, vacuous tests: never counted as bugs
+    harness_rejections: int = 0  # generated harnesses refused by review or audit, so never run
     cost_usd: float = 0.0
     tavily_credits: float = 0.0
     human_review_minutes: float = 0.0

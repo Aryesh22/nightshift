@@ -9,6 +9,7 @@
     "contracts": 1,
     "campaigns": 4,
     "infra_failures": 1,
+    "harness_rejections": 0,
     "cost_usd": 0.2496,
     "tavily_credits": 0,
     "human_review_minutes": 0.0

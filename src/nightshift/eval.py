@@ -185,6 +185,7 @@ class SystemMetrics:
     rejected_findings: int = 0
     unresolved_findings: int = 0
     infra_failures: int = 0
+    harness_rejections: int = 0
     raw_anomalies: int = 0
     known_defects_total: int = 0
     known_defects_exposed: int = 0
@@ -245,6 +246,7 @@ class EvaluationResult:
             ("Rejected / unresolved", f"{b.rejected_findings} / {b.unresolved_findings}",
              f"{c.rejected_findings} / {c.unresolved_findings}"),
             ("Infrastructure failures", str(b.infra_failures), str(c.infra_failures)),
+            ("Harnesses rejected before running", str(b.harness_rejections), str(c.harness_rejections)),
             ("Tavily credits", f"{b.tavily_credits:.1f}", f"{c.tavily_credits:.1f}"),
         ]
         stopped = [(task, mode, report.get("stopped_reason")) for task, modes in self.task_reports.items()
@@ -382,6 +384,7 @@ def compute_metrics(mode: str, reports: Sequence[dict], tasks: Sequence[EvalTask
         rejected_findings=rejected,
         unresolved_findings=unresolved,
         infra_failures=sum(r.get("stats", {}).get("infra_failures", 0) for r in reports),
+        harness_rejections=sum(r.get("stats", {}).get("harness_rejections", 0) for r in reports),
         raw_anomalies=raw,
         runs=len(reports),
         stopped_runs=sum(1 for r in reports if r.get("stopped_reason")),

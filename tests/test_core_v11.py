@@ -65,10 +65,11 @@ def contract_payload(source="README.md"):
 
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
-                 ultra_unavailable=False):
+                 ultra_unavailable=False, decorated_keys=False, review_rejects=False):
         self.calls, self.contexts = [], []
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
+        self.decorated_keys, self.review_rejects = decorated_keys, review_rejects
         self.strategy_calls = 0
 
     def __call__(self, request):
@@ -86,7 +87,9 @@ class ScriptedCore:
             payload = {"adapter_source": ADAPTER.replace("reviewlib.encode(x)", "missing_helper(x)") if bad else ADAPTER,
                        "strategy_source": STRATEGY, "control_input": repr("ok")}
         elif system == ADAPTER_REVIEW_SYSTEM:
-            payload = {"approved": True, "reason": "Direct declared calls preserve their inputs/results; immutable claim."}
+            payload = ({"approved": False, "reason": "The strategy generates values outside the contract domain."}
+                       if self.review_rejects else
+                       {"approved": True, "reason": "Direct declared calls preserve their inputs/results; immutable claim."})
         elif system == INVESTIGATE_SYSTEM:
             initial = json.loads(body["messages"][1]["content"])
             turns = sum(m["role"] == "assistant" for m in body["messages"])
@@ -105,6 +108,8 @@ class ScriptedCore:
             else:
                 payload = {"verdict": self.decision, "reason": "Decision cites the recorded control, pinned docs and replays.",
                            "check_ids": [0] if self.no_tools else [0, 1, 2, 3, 4]}
+            if self.decorated_keys:  # as Nemotron Super VL wrote them on NVIDIA's API
+                payload = {f":{key}": value for key, value in payload.items()}
         else:
             if self.ultra_unavailable:
                 raise httpx.ConnectError("offline optional Ultra", request=request)
@@ -242,6 +247,58 @@ async def test_core_harness_repair_cannot_loop_forever(core_repo, tmp_path):
     assert script.strategy_calls == 2 and len(payload["campaigns"]) == 2
     assert payload["findings"] == []
     assert payload["stats"]["infra_failures"] == 2
+    assert payload["stats"]["harness_rejections"] == 0
+
+
+@respx.mock
+async def test_rejected_harnesses_are_not_counted_as_infrastructure_failures(core_repo, tmp_path):
+    script = ScriptedCore(review_rejects=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    assert [r["kind"] for r in payload["campaigns"]] == ["harness_rejected", "harness_rejected"]
+    assert payload["stats"]["harness_rejections"] == 2
+    assert payload["stats"]["infra_failures"] == 0 and payload["stats"]["campaigns"] == 0
+    assert payload["findings"] == []
+
+
+@respx.mock
+async def test_investigator_repairs_decorated_action_keys(core_repo, tmp_path):
+    script = ScriptedCore(decorated_keys=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    assert payload["findings"][0]["status"] == "ai_reviewed"
+    final = [c for c in script.contexts if c[0]["content"] == INVESTIGATE_SYSTEM][-1]
+    echoed = [json.loads(m["content"]) for m in final if m["role"] == "assistant"]
+    assert len(echoed) == 4 and all(set(e) == {"tool", "arguments", "question"} for e in echoed)
+
+
+def test_normalize_action_repairs_key_spelling_only():
+    from nightshift.pipeline.investigator import normalize_action
+
+    assert normalize_action({":tool": "t", " Arguments ": {}, '"question"': "q", "extra": 1}) == {
+        "tool": "t", "arguments": {}, "question": "q"}
+    assert normalize_action({"tool": "exact", ":tool": "decorated"})["tool"] == "exact"
+    assert normalize_action({":tool": "decorated", "tool": "exact"})["tool"] == "exact"
+    assert normalize_action({"tools": "t", 1: "x"}) == {}
+
+
+async def test_unknown_investigator_tool_tells_the_model_the_expected_shape():
+    tools = RefutationTools(None, None, None, None, None, "f1", repr(" "))
+    response = await tools.execute(None, None, None)
+    result = json.loads(response["result"])
+    assert result["error"] == "ValueError" and result["submitted"] is False
+    assert '"tool"' in result["message"] and "inspect_doc_and_source" in result["message"]
+    assert tools.result.calls == 1  # a rejected call still uses the call cap
 
 
 @respx.mock

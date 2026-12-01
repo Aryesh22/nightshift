@@ -204,7 +204,9 @@ def test_run_evaluation_cli_requires_a_task_source_and_a_key(monkeypatch):
         main([])
     monkeypatch.setattr("nightshift.config.Settings.from_env",
                         classmethod(lambda cls: cls("", 1.0, Path("c"), Path("r"))))
-    with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
+    from nightshift.config import API_KEY_ENV  # OPENROUTER_API_KEY or NVIDIA_API_KEY, per the active profile
+
+    with pytest.raises(SystemExit, match=API_KEY_ENV):
         main(["--fixtures", "--tasks", "toycodec"])
     with pytest.raises(SystemExit, match="unknown task"):
         main(["--fixtures", "--tasks", "nope"])

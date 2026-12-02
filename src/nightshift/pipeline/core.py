@@ -16,7 +16,7 @@ from nightshift.contracts.render import render_test
 from nightshift.contracts.runner import run_contract
 from nightshift.llm import BudgetExceeded
 from nightshift.pipeline.contracts_stage import (
-    build_documentation, extract_contracts, generate_harness, literal_value, retrieve_documentation,
+    build_documentation, extract_contracts, generate_harness, literal_value, refine_domain, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import failure_fingerprint, outcome_dict
 from nightshift.pipeline.read import clone, source_revision
@@ -139,7 +139,9 @@ async def run_core(config, client, sandbox, *, tavily=None):
                 errors.append({"contract_id": contract.contract_id, "stage": "contract", "error": "ambiguous contract refused"})
                 checkpoint()
                 continue
-            for variant in range(config.variants_per_target):
+            # A contract's domain is narrowed at most once per run; that may add one variant (below).
+            variants, variant, refined = config.variants_per_target, 0, False
+            while variant < variants:
                 feedback = ""
                 for attempt in range(2):
                     frozen = contract.hash
@@ -202,7 +204,8 @@ async def run_core(config, client, sandbox, *, tavily=None):
                         (finding_dir / "discovery.py").write_text(code)
                         tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
                                                 python=config.python, tavily=tavily, online_lookup=config.online_lookup,
-                                                airgapped=config.airgapped, repo_url=config.repo_url)
+                                                airgapped=config.airgapped, repo_url=config.repo_url,
+                                                documents=bundle.documents)
                         investigations[identifier] = tools
                         tools.on_update = checkpoint
                         investigation = await investigate_candidate(client, tools, outcome, namespace=namespace)
@@ -219,6 +222,27 @@ async def run_core(config, client, sandbox, *, tavily=None):
                             tools.result.checks = list(finding.checks)
                             traces.extend(finding.route_trace[trace_count:])
                         checkpoint()
+                        if investigation.status == "rejected" and investigation.outside_domain and not refined:
+                            # Narrow the domain so the next variant does not shrink to this input again.
+                            refined = True
+                            revised, domain_trace = await refine_domain(
+                                client, contract, bundle, failure["input"], control_input=approved.control_input,
+                                namespace=namespace)
+                            traces.extend(domain_trace)
+                            if revised is None:
+                                row["domain_refinement"] = {"refined": False, "reason": next(
+                                    (t.escalation_reason for t in reversed(domain_trace) if t.escalation_reason),
+                                    "the documentation states no restriction this input breaks")}
+                            else:
+                                row["domain_refinement"] = {"refined": True, "contract_hash": revised.hash,
+                                                            "version": revised.version,
+                                                            "precondition": revised.precondition}
+                                contracts[contracts.index(contract)] = revised
+                                contract = revised
+                                _write(directory / "contracts.json", [c.to_dict() for c in contracts])
+                                if variant == variants - 1:
+                                    variants += 1
+                            checkpoint()
                         break
                     repairable = (outcome.kind in {"vacuous", "setup_error", "infra_error"} or outcome.low_reach)
                     if outcome.kind != "passed":
@@ -230,6 +254,7 @@ async def run_core(config, client, sandbox, *, tavily=None):
                     checkpoint()
                     if not repairable:
                         break
+                variant += 1
     except BudgetExceeded as exc:
         stopped = f"budget: {exc}"
         for tools in investigations.values():

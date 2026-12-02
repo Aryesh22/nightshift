@@ -18,7 +18,7 @@ from nightshift.contracts.runner import run_contract
 from nightshift.llm import Budget, BudgetExceeded, NemotronClient, ResponseCache
 from nightshift.llm.client import LLMResult
 from nightshift.pipeline.contracts_stage import (
-    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
+    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, DOMAIN_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
     build_documentation, literal_value, parse_contracts, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import (
@@ -62,18 +62,21 @@ def contract_payload(source="README.md"):
     return {"contracts": [{"contract_id": "reviewlib.roundtrip", "family": "roundtrip",
         "apis": ["reviewlib.encode", "reviewlib.decode"], "claim": PROMISE,
         "evidence": [{"source": source, "excerpt": PROMISE}], "precondition": "isinstance(x, str)",
+        "example_input": repr("ok"),
         "equivalence": "type_and_value", "status": "explicit"}]}
 
 
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
-                 ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None):
+                 ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None,
+                 outside_domain=False):
         self.calls, self.contexts = [], []
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
         self.decorated_keys, self.review_rejects = decorated_keys, review_rejects
         self.at_cap = at_cap  # None, "heeds" or "ignores": keep requesting tools past the call cap
         self.strategy_calls = 0
+        self.outside_domain = outside_domain  # reject the candidate as outside the documented domain
 
     def __call__(self, request):
         body = json.loads(request.content)
@@ -84,6 +87,8 @@ class ScriptedCore:
             context = json.loads(body["messages"][1]["content"].split("\nPropose", 1)[0])
             remote = [d["source"] for d in context["documents"] if d["source"].startswith("https://")]
             payload = contract_payload(remote[0] if remote else "README.md")
+        elif system == DOMAIN_SYSTEM:
+            payload = {"rule": "'\\\\' not in x", "evidence": [{"source": "README.md", "excerpt": PROMISE}]}
         elif system == HARNESS_SYSTEM:
             self.strategy_calls += 1
             bad = self.always_broken or self.broken_first and self.strategy_calls == 1
@@ -114,6 +119,8 @@ class ScriptedCore:
             else:
                 payload = {"verdict": self.decision, "reason": "Decision cites the recorded control, pinned docs and replays.",
                            "check_ids": [0] if self.no_tools else [0, 1, 2, 3, 4]}
+                if self.outside_domain:
+                    payload["outside_domain"] = True
             if self.decorated_keys:  # as Nemotron Super VL wrote them on NVIDIA's API
                 payload = {f":{key}": value for key, value in payload.items()}
         else:
@@ -223,6 +230,86 @@ async def test_core_end_to_end_real_contract_tools_and_v1(core_repo, tmp_path, m
     assert (run_dir / "investigations/f1.json").exists()
     assert len(json.loads((run_dir / "rejected.json").read_text())) == (decision == "reject")
     assert len(json.loads((run_dir / "unresolved.json").read_text())) == (decision == "unresolved")
+
+
+@respx.mock
+async def test_an_input_rejected_as_outside_the_domain_narrows_the_next_campaign(core_repo, tmp_path):
+    # Seen live on iniparser: both variants shrank to whitespace section names the README excludes,
+    # so the in-domain defect (values losing their spaces) was never reached.
+    script = ScriptedCore(decision="reject", outside_domain=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    [finding] = payload["findings"]
+    assert finding["status"] == "rejected" and finding["contract"]["version"] == 1
+    [revised] = payload["contracts"]
+    assert revised["version"] == 2 and revised["supersedes"] == finding["contract"]["hash"]
+    assert revised["precondition"] == "(isinstance(x, str)) and ('\\\\' not in x)"
+    [refinement] = [c["domain_refinement"] for c in payload["campaigns"] if "domain_refinement" in c]
+    assert refinement["refined"] is True and refinement["contract_hash"] == revised["hash"]
+    # variants_per_target is 1, so the narrowed contract gets one extra variant, and only one.
+    assert {c["variant"] for c in payload["campaigns"]} == {0, 1}
+    assert all(c["contract_hash"] == revised["hash"] for c in payload["campaigns"] if c["variant"] == 1)
+    for messages in script.contexts:
+        if messages[0]["content"] == DOMAIN_SYSTEM:  # documentation only, like contract extraction
+            joined = json.dumps(messages)
+            assert BODY_SENTINEL not in joined and "Decision cites" not in joined
+
+
+@respx.mock
+@pytest.mark.parametrize("decision, outside", [("reject", False), ("accept", True)])
+async def test_only_an_outside_domain_rejection_narrows_the_contract(core_repo, tmp_path, decision, outside):
+    script = ScriptedCore(decision=decision, outside_domain=outside)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["contracts"][0]["version"] == 1
+    assert not any(messages[0]["content"] == DOMAIN_SYSTEM for messages in script.contexts)
+
+
+@respx.mock
+@pytest.mark.parametrize("first_rule, refusal", [
+    ("len(x) > 0", "the rule must be False for 'a\\\\b'"),
+    ("len(x) < 0", "with the rule the precondition accepts no input"),
+    ("x[0] == 'q' and all(c for c in y)", "refers to x, y"),
+])
+async def test_a_rule_must_exclude_the_input_and_still_accept_some(core_repo, tmp_path, first_rule, refusal):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import refine_domain
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    evidence = [{"source": "README.md", "excerpt": PROMISE}]
+    replies = [{"rule": first_rule, "evidence": evidence},
+               {"rule": "'\\\\' not in s", "evidence": evidence}]
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(replies[len(seen) - 1])}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        revised, _ = await refine_domain(client, contract, bundle, repr("a\\b"), control_input=repr("ok"),
+                                         namespace="t")
+    finally:
+        await client.aclose()
+    assert refusal in seen[1][-1]["content"]
+    assert revised.version == 2 and revised.contract_id == contract.contract_id
+    assert revised.precondition == "(isinstance(x, str)) and ('\\\\' not in x)"
+    assert revised.revision_reason.startswith("review judged 'a\\\\b' outside the documented domain")
+    with pytest.raises(ValueError, match="cannot set"):
+        contract.revise("r", version=3)
 
 
 @respx.mock
@@ -741,3 +828,560 @@ async def test_harness_retry_feedback_names_the_audit_problems(core_repo, tmp_pa
     assert "missing top-level function `forward`" in feedback
     assert seen[0]["required_functions"]["adapter"] == ["forward", "backward"]
     assert "def forward(x):" in seen[0]["adapter_template"]
+
+
+@pytest.mark.parametrize("strategy, problem", [
+    ("def inputs():\n    return st.dict(keys=st.text(), values=st.text())\n",
+     "`st.dict` is not a hypothesis.strategies function; use st.dictionaries(keys, values)"),
+    ("def inputs():\n    return st.dictionaries(st.text(alphanumeric()), st.text(alphanumeric()))\n",
+     "`alphanumeric` is not defined"),
+    ("def inputs():\n    return st.dictionaries(st.text(exclude_characters='='), st.text())\n",
+     "st.text() has no keyword `exclude_characters`; its keywords are alphabet, max_size, min_size"),
+])
+def test_strategy_names_that_cannot_run_are_named(strategy, problem):
+    import ast
+
+    from nightshift.pipeline.contracts_stage import strategy_name_problems
+
+    [found] = strategy_name_problems(ast.parse(strategy))
+    assert problem in found
+
+
+def test_strategy_name_check_accepts_working_strategies():
+    import ast
+
+    from nightshift.contracts import library
+    from nightshift.pipeline.contracts_stage import strategy_name_problems
+
+    example = json.loads(HARNESS_SYSTEM[HARNESS_SYSTEM.rindex('{"strategy_source"'):])
+    sources = [STRATEGY, example["strategy_source"],
+               *(h.strategy_source for h in vars(library).values() if isinstance(h, Harness)),
+               "import string\nLINE_BREAKS = '\\n\\r'\ndef inputs():\n"
+               "    keys = st.text(st.characters(exclude_characters='=' + LINE_BREAKS))\n"
+               "    return st.dictionaries(keys, st.text(string.printable)).map(lambda d: {k: v for k, v in d.items()})\n"]
+    for source in sources:
+        assert strategy_name_problems(ast.parse(source)) == [], source
+    assert isinstance(literal_value(example["control_input"]), dict)
+
+
+@respx.mock
+async def test_harness_takes_a_json_control_value_checked_against_the_precondition(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import generate_harness
+
+    reviewed = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        if body["messages"][0]["content"] == ADAPTER_REVIEW_SYSTEM:
+            reviewed.append(json.loads(body["messages"][1]["content"]))
+            payload = {"approved": True, "reason": "Direct declared calls."}
+        else:  # a dict written as a JSON object rather than as a literal string
+            payload = {"adapter_source": ADAPTER, "strategy_source": STRATEGY, "control_input": {"a": "b c"}}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    payload = contract_payload()
+    payload["contracts"][0].update(precondition="isinstance(x, dict)", example_input="{'a': 'b'}")
+    contract = parse_contracts(payload, bundle, "reviewlib", 1)[0]
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        approved, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert feedback == "" and approved.control_input == "{'a': 'b c'}"
+    assert "control_input" not in reviewed[0]  # checked by the controller, not by the reviewer
+
+
+@respx.mock
+async def test_unparseable_control_feedback_shows_the_literal_forms(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import generate_harness
+
+    def respond(request):
+        payload = {"adapter_source": ADAPTER, "strategy_source": STRATEGY, "control_input": "'{'}'hello'='world'}'"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        approved, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert approved is None
+    assert "ast.literal_eval-safe" in feedback and "\"{'a': 'b'}\" for a dict" in feedback
+
+
+@pytest.mark.parametrize("predicate", [
+    "isinstance(x, dict) and all(v.splitlines() in ([], [v]) for v in x.values())",
+    "all(k.isidentifier() and not k.startswith('#') for k in x.keys())",
+])
+def test_precondition_may_call_read_only_methods(predicate):
+    from nightshift.pipeline.contracts_stage import validate_predicate
+
+    validate_predicate(predicate)
+
+
+@pytest.mark.parametrize("predicate", ["x.__class__", "x.pop()", "x.values", "x.keys().__class__", "''.join(x)"])
+def test_precondition_rejects_attributes_outside_the_read_only_methods(predicate):
+    from nightshift.pipeline.contracts_stage import validate_predicate
+
+    with pytest.raises(ValueError, match="precondition may call only these methods"):
+        validate_predicate(predicate)
+
+
+def test_restrictions_must_live_in_one_contracts_precondition(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [good] = contract_payload()["contracts"]
+    restriction = {**good, "contract_id": "reviewlib.precondition_no_backslash",
+                   "claim": "all(chr(92) not in s for s in [x])"}
+    repeat = {**good, "contract_id": "reviewlib.roundtrip_again", "precondition": "len(x) < 5"}
+    rejected = []
+    contracts = parse_contracts({"contracts": [good, restriction, repeat]}, bundle, "reviewlib", 3, rejected=rejected)
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"]
+    assert "does not mention reviewlib.encode, reviewlib.decode" in rejected[0]
+    assert "reviewlib.roundtrip already covers reviewlib.encode and reviewlib.decode" in rejected[1]
+
+
+def test_investigator_prompt_defines_verdicts_by_library_bug():
+    from nightshift.pipeline.investigator import investigate_system
+
+    prompt = investigate_system(False)
+    assert "accept: a real library bug" in prompt and "reject: not a library bug" in prompt
+    assert "so that the documented claim is false, is an accept" in prompt
+
+
+def test_precondition_is_renamed_to_x_and_must_accept_some_input(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    renamed = {**record, "precondition": "isinstance(s, str) and s.splitlines() == [s]"}
+    [contract] = parse_contracts({"contracts": [renamed]}, bundle, "reviewlib", 1)
+    assert contract.precondition == "isinstance(x, str) and x.splitlines() == [x]"
+    # Today's Nemotron precondition: a list never equals a tuple, so no key can pass.
+    unsatisfiable = {**record, "precondition": "isinstance(x, dict) and all(k.splitlines() == ([], [k]) for k in x)",
+                     "example_input": "{'a': 'b'}"}
+    with pytest.raises(ValueError, match="accepts no input: it is not True for example_input \"\\{'a': 'b'\\}\" or any"):
+        parse_contracts({"contracts": [unsatisfiable]}, bundle, "reviewlib", 1)
+    with pytest.raises(ValueError, match="refers to s, y"):
+        parse_contracts({"contracts": [{**record, "precondition": "s == y"}]}, bundle, "reviewlib", 1)
+
+
+@pytest.mark.parametrize("example", ["True", "['hello world']", "not a literal", None])
+def test_a_wrong_example_does_not_cost_a_satisfiable_contract(core_repo, example):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    record = {k: v for k, v in record.items() if k != "example_input"}
+    if example is not None:
+        record["example_input"] = example
+    [contract] = parse_contracts({"contracts": [record]}, bundle, "reviewlib", 1)
+    assert contract.precondition == "isinstance(x, str)"
+
+
+@respx.mock
+async def test_dropped_contracts_get_one_repair_turn(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import extract_contracts
+
+    shout = "shout_fast(s) returns exactly shout(s) for any str s."
+    with (core_repo / "reviewlib/__init__.py").open("a") as module:
+        module.write('\ndef shout(s: str) -> str:\n    return s.upper()\n\ndef shout_fast(s: str) -> str:\n    return s.upper()\n')
+    with (core_repo / "README.md").open("a") as readme:
+        readme.write(shout + "\n")
+    [good] = contract_payload()["contracts"]
+    equivalent = {**good, "contract_id": "reviewlib.same", "family": "equivalent", "apis": ["reviewlib.shout", "reviewlib.shout_fast"],
+                  "claim": shout, "evidence": [{"source": "README.md", "excerpt": shout}], "precondition": "isinstance(x, str)"}
+    broken = {**equivalent, "precondition": "isinstance(s, str) and len(s) < 0"}  # renamed to x; accepts nothing
+    seen = []
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        seen.append(messages)
+        contracts = [good, broken] if len(seen) == 1 else [good, equivalent]
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"contracts": contracts})}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    dropped = []
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "reviewlib", 4, namespace="t", rejected=dropped)
+    finally:
+        await client.aclose()
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip", "reviewlib.same"]
+    assert dropped == [] and len(seen) == 2
+    assert "accepts no input" in seen[1][-1]["content"]
+
+
+@respx.mock
+@pytest.mark.parametrize("third_is_fixed", [True, False])
+async def test_when_every_contract_is_refused_twice_one_repair_turn_follows(core_repo, tmp_path, third_is_fixed):
+    # Seen live on iniparser: no evidence at all, then a precondition with one unclosed bracket.
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import extract_contracts
+
+    [good] = contract_payload()["contracts"]
+    unclosed = {**good, "precondition": "isinstance(x, str) and all(c != '\\x00' for c in x"}
+    replies = [[{**good, "evidence": []}], [unclosed], [good if third_is_fixed else unclosed], [good]]
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        content = json.dumps({"contracts": replies[len(seen) - 1]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    dropped = []
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "reviewlib", 1, namespace="t", rejected=dropped)
+    finally:
+        await client.aclose()
+    assert len(seen) == 3  # bounded: the turn is not repeated
+    assert "'(' was never closed at column 27" in seen[2][-1]["content"]
+    if third_is_fixed:
+        assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"] and dropped == []
+    else:
+        assert contracts is None and "was never closed" in dropped[0]
+
+
+def test_too_many_proposals_keep_the_first_valid_ones(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [good] = contract_payload()["contracts"]
+    invalid = {**good, "contract_id": "reviewlib.bad", "evidence": []}
+    extra = {**good, "contract_id": "reviewlib.extra"}
+    rejected = []
+    contracts = parse_contracts({"contracts": [invalid, good, extra]}, bundle, "reviewlib", 1, rejected=rejected)
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"]
+    assert "needs source-backed evidence" in rejected[0]
+    assert "not considered; at most 1 contracts are kept" in rejected[1]
+
+
+def test_quotes_may_run_across_markdown_list_markers():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "Guarantee: `f(g(x)) == x`.\n\nSupported domain:\n\n- Keys are short.\n1. Values are text.\n"
+    quote = "Guarantee: f(g(x)) == x. Supported domain: Keys are short. Values are text."
+    assert locate_quote(document, quote) == document.strip()
+    assert locate_quote(document, "Supported domain: Keys are long.") is None
+
+
+def test_quotes_written_with_escaped_line_breaks_match_the_document():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "Guarantee: `f(g(x)) == x`.\n\nSupported domain:\n\n- Keys are short.\n"
+    # Lightning wrote the two characters backslash, n where the document has line breaks.
+    quote = "Guarantee: `f(g(x)) == x`.\\n\\nSupported domain:\\n- Keys are short."
+    assert locate_quote(document, quote) == document.strip()
+    shown = "Escapes such as \\n are kept as written."  # a document that really shows backslash-n
+    assert locate_quote(shown, "Escapes such as \\n are kept") == "Escapes such as \\n are kept"
+
+
+def test_precondition_may_use_ord_and_names_a_call_it_cannot_use():
+    from nightshift.pipeline.contracts_stage import validate_predicate
+
+    validate_predicate("isinstance(x, str) and all(not 0xD800 <= ord(c) <= 0xDFFF for c in x)")
+    with pytest.raises(ValueError, match=r"precondition calls sorted\(\); it may call only abs, all, any, isinstance"):
+        validate_predicate("sorted(x) == x")
+
+
+@pytest.mark.parametrize("checks, approved", [
+    ({"calls_declared_apis": True, "strategy_type_matches": True, "strategy_generates": True}, True),
+    ({"calls_declared_apis": True, "strategy_type_matches": False, "strategy_generates": True}, False),
+])
+def test_review_approval_comes_from_the_four_checks_not_domain_notes(checks, approved):
+    from nightshift.pipeline.contracts_stage import review_decision
+
+    review = review_decision({**checks, "approved": False, "reason": "Keys may contain '='.",
+                              "domain_notes": "generates keys the precondition rejects"})
+    assert review["approved"] is approved
+    assert ("failed: strategy_type_matches" in review["reason"]) is not approved
+    assert review_decision({"approved": True, "reason": "older format"})["approved"] is True
+    with pytest.raises(ValueError, match="answer each check with true or false"):
+        review_decision({**checks, "strategy_generates": "yes", "reason": "r"})
+
+
+def test_investigator_sees_the_section_that_defines_the_documented_domain():
+    from nightshift.contracts import Evidence
+    from nightshift.pipeline.contracts_stage import Document
+    from nightshift.pipeline.investigator import documentation_context, investigate_system
+
+    readme = ("# lib\n\n```python\n# a comment, not a heading\n```\n\n## Guarantees\n\n"
+              "For every supported string s, fast(s) == slow(s).\n\nA string is supported when it is a digit run.\n\n"
+              "## Changelog\n\nunrelated\n")
+    evidence = [Evidence("README.md", "For every supported string s, fast(s) == slow(s).", "h", "pinned repository")]
+    [section] = documentation_context({"README.md": Document("README.md", readme, "r", "h")}, evidence)
+    assert section["text"].startswith("## Guarantees") and "supported when it is a digit run" in section["text"]
+    assert "Changelog" not in section["text"] and "a comment" not in section["text"]
+    assert "not from the precondition" in investigate_system(False)
+
+
+@respx.mock
+async def test_inspection_returns_the_documentation_around_the_evidence(core_repo, tmp_path):
+    script = ScriptedCore()
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    [inspected] = [c for c in payload["findings"][0]["checks"] if c["tool"] == "inspect_doc_and_source"]
+    documentation = json.loads(inspected["result"])["documentation"]
+    assert documentation == [{"source": "README.md", "text": "# reviewlib\n" + PROMISE + "\n"}]
+
+
+@respx.mock
+async def test_contract_repair_turn_asks_for_evidence_not_a_frozen_claim(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import CONTRACT_REPAIR_NOTE, extract_contracts
+
+    [good] = contract_payload()["contracts"]
+    seen = []
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        seen.append(messages)
+        contracts = [{**good, "evidence": [{"source": "README.md", "excerpt": "an invented promise"}]}] if len(seen) == 1 else [good]
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"contracts": contracts})}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "reviewlib", 1, namespace="t")
+    finally:
+        await client.aclose()
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"]
+    repair = seen[1][-1]["content"]
+    assert repair.startswith(CONTRACT_REPAIR_NOTE) and "frozen claim" not in repair
+    assert "does not appear in README.md" in repair
+
+
+def test_precondition_may_state_a_grammar_with_re_fullmatch(core_repo):
+    from nightshift.pipeline.contracts_stage import validate_predicate
+
+    grammar = "isinstance(x, str) and re.fullmatch(r'v?[0-9]+(\\.[0-9]+)*(rc[0-9]+)?', x.strip(), re.IGNORECASE)"
+    validate_predicate(grammar)
+    validate_predicate("x.split('.')[0].isdigit() and x.replace('-', '').isalnum()")
+    for unsafe in ("re.compile('a')", "re.__dict__", "re.sub('a', 'b', x)"):
+        with pytest.raises(ValueError, match="only re.fullmatch, re.match, re.search"):
+            validate_predicate(unsafe)
+    with pytest.raises(ValueError, match="not a valid Python expression .*every bracket is closed"):
+        validate_predicate("isinstance(x, str) and (x != ''")
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    [contract] = parse_contracts({"contracts": [{**record, "precondition": grammar.replace("x", "v"),
+                                                 "example_input": "'v1.2rc1'"}]}, bundle, "reviewlib", 1)
+    assert contract.precondition.startswith("isinstance(x, str) and re.fullmatch(")  # re is not taken for the input
+
+
+async def test_rendered_test_evaluates_a_regex_precondition(tmp_path):
+    from nightshift.contracts.library import BASE64_HARNESS, BASE64_ROUNDTRIP
+
+    contract = replace(BASE64_ROUNDTRIP, precondition="re.fullmatch(rb'[a-z]*', x) is not None")
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(tmp_path), "", [])
+    try:
+        outcome = await run_contract(sandbox, base, contract, BASE64_HARNESS, max_examples=20, python=sys.executable)
+        assert outcome.kind == "passed", outcome.reason
+        assert outcome.stats["precondition_ok"] > 0
+    finally:
+        await sandbox.close(base)
+
+
+def test_a_roundtrip_in_the_undocumented_order_is_rejected(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]  # PROMISE states decode(encode(x)) returns x
+    reversed_order = {**record, "apis": ["reviewlib.decode", "reviewlib.encode"]}
+    with pytest.raises(ValueError, match=r"the documentation states decode\(encode\(...\)\), so the documented roundtrip's "
+                                         r"apis are \['reviewlib.encode', 'reviewlib.decode'\]"):
+        parse_contracts({"contracts": [reversed_order]}, bundle, "reviewlib", 1)
+
+
+@pytest.mark.parametrize("apis", [["reviewlib.encode", "reviewlib.decode"], ["reviewlib.decode", "reviewlib.encode"]])
+def test_a_documented_roundtrip_pair_is_not_accepted_as_equivalent(core_repo, apis):
+    # Seen live: "loads_ini and dumps_ini are inverse functions" filed as equivalent, i.e. f(x) == g(x).
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]  # PROMISE states decode(encode(x)) returns x
+    as_equivalent = {**record, "family": "equivalent", "apis": apis}
+    with pytest.raises(ValueError, match=r"the documentation states decode\(encode\(...\)\): encode and decode are a "
+                                         r"documented roundtrip"):
+        parse_contracts({"contracts": [as_equivalent]}, bundle, "reviewlib", 1)
+
+
+def test_quotes_may_differ_from_the_document_only_in_spacing():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "Canonical form: `alpha`→`a`,\n`beta`→`b`."
+    assert locate_quote(document, "Canonical form: alpha → a, beta → b.") == document
+    assert locate_quote(document, "Canonical form: alpha → b, beta → a.") is None
+
+
+SUPPORTED_DOMAIN = ("## Guarantees\n\nRead back exactly.\n\nSupported domain:\n\n"
+                    "- Keys are non-empty strings with no `=`.\n- Values have no line breaks.\n\nSee also the FAQ.\n")
+
+
+def test_a_list_flattened_onto_one_line_is_still_the_document_text():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    found = locate_quote(SUPPORTED_DOMAIN, "Supported domain: - Keys are non-empty strings with no =. - Values have no line breaks.")
+    assert found == "Supported domain:\n\n- Keys are non-empty strings with no `=`.\n- Values have no line breaks."
+    assert locate_quote(SUPPORTED_DOMAIN, "Supported keys are non-empty strings with no =.") is None
+
+
+def test_a_numbered_list_flattened_onto_one_line_is_still_the_document_text():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "A string is supported when it is:\n\n1. an optional `v` prefix,\n2. a release.\n"
+    found = locate_quote(document, "A string is supported when it is: 1. an optional v prefix, 2. a release.")
+    assert found == document.strip()
+    assert locate_quote(document, "A string is supported when it is: an optional w prefix") is None
+
+
+def test_a_precondition_that_raises_names_the_error(core_repo):
+    # Seen live on iniparser, three times: `for k in x[s].keys()` outside the generator that binds s.
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    scoped = {**record, "precondition": "isinstance(x, str) and all(c for c in x) and all(c for c in c)"}
+    with pytest.raises(ValueError, match="accepts no input.*evaluating it raised NameError: name 'c' is not defined"):
+        parse_contracts({"contracts": [scoped]}, bundle, "reviewlib", 1)
+
+
+def test_a_misquoted_excerpt_is_refused_with_the_passage_it_was_closest_to(core_repo):
+    # Seen live: "Supported domain:" and its first bullet merged into "Supported section names ...",
+    # twice, because the refusal never showed the model the text it had misquoted.
+    from nightshift.pipeline.contracts_stage import closest_passage, locate_quote
+
+    misquote = "Supported keys are non-empty strings with no =. Values have no line breaks."
+    near = closest_passage(SUPPORTED_DOMAIN, misquote)
+    assert near == "Supported domain:\n\n- Keys are non-empty strings with no `=`.\n- Values have no line breaks."
+    assert locate_quote(SUPPORTED_DOMAIN, near) == near
+    assert closest_passage(SUPPORTED_DOMAIN, "The frobnicator caches every request for ten minutes.") is None
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    source = record["evidence"][0]["source"]
+    sentence = bundle.documents[source].text.strip().splitlines()[-1]
+    garbled = {**record, "evidence": [{"source": source, "excerpt": "Also, " + sentence.lower()}]}
+    with pytest.raises(ValueError, match="the closest passage in .* reads"):
+        parse_contracts({"contracts": [garbled]}, bundle, "reviewlib", 1)
+
+
+@respx.mock
+async def test_control_input_the_precondition_rejects_is_sent_back_to_lightning(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import generate_harness
+
+    def respond(request):
+        payload = {"adapter_source": ADAPTER, "strategy_source": STRATEGY, "control_input": "['ok']"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        approved, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert approved is None
+    assert "control_input \"['ok']\" is not accepted by the precondition 'isinstance(x, str)'" in feedback
+
+
+def test_direction_is_checked_against_the_whole_cited_document(core_repo):
+    (core_repo / "README.md").write_text("# reviewlib\nencode writes a supported string as text.\n\n"
+                                         "Guarantee: decode(encode(x)) == x for supported strings.\n")
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    describing = {**record, "apis": ["reviewlib.decode", "reviewlib.encode"],
+                  "claim": "for supported text, encode(decode(text)) == text",
+                  "evidence": [{"source": "README.md", "excerpt": "encode writes a supported string as text."}]}
+    with pytest.raises(ValueError, match=r"the documentation states decode\(encode\(...\)\)"):
+        parse_contracts({"contracts": [describing]}, bundle, "reviewlib", 1)
+
+
+def test_a_guarantee_for_supported_inputs_cannot_have_precondition_true(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]  # PROMISE: "For supported strings, ..."
+    with pytest.raises(ValueError, match="holds only for supported inputs, so the precondition cannot be True"):
+        parse_contracts({"contracts": [{**record, "precondition": "True"}]}, bundle, "reviewlib", 1)
+
+
+@respx.mock
+async def test_harness_code_is_compiled_before_it_runs(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import generate_harness
+
+    repeated = "def inputs():\n    return st.text(st.characters(exclude_characters='a', exclude_characters='b'))\n"
+
+    def respond(request):
+        payload = {"adapter_source": ADAPTER, "strategy_source": repeated, "control_input": repr("ok")}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        approved, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert approved is None and "strategy_source line 2: keyword argument repeated" in feedback
+
+
+def test_investigator_accepts_only_claims_the_documentation_makes():
+    from nightshift.pipeline.investigator import investigate_system
+
+    assert "Accept only when the\ndocumentation makes the contract's claim itself" in investigate_system(False)
+
+
+@respx.mock
+async def test_a_hinted_pair_without_a_contract_gets_one_repair_turn(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import extract_contracts
+
+    shout = "shout_fast(s) returns exactly shout(s) for any str s."
+    with (core_repo / "reviewlib/__init__.py").open("a") as module:
+        module.write('\ndef shout(s: str) -> str:\n    return s.upper()\n\ndef shout_fast(s: str) -> str:\n    return s.upper()\n')
+    with (core_repo / "README.md").open("a") as readme:
+        readme.write(shout + "\n")
+    [good] = contract_payload()["contracts"]
+    equivalent = {**good, "contract_id": "reviewlib.same", "family": "equivalent", "apis": ["reviewlib.shout", "reviewlib.shout_fast"],
+                  "claim": shout, "evidence": [{"source": "README.md", "excerpt": shout}], "precondition": "isinstance(x, str)"}
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        contracts = [good] if len(seen) == 1 else [good, equivalent]
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"contracts": contracts})}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    assert any(set(h["apis"]) == {"reviewlib.shout", "reviewlib.shout_fast"} for h in bundle.pair_hints)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "reviewlib", 4, namespace="t")
+    finally:
+        await client.aclose()
+    assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip", "reviewlib.same"]
+    assert len(seen) == 2 and "These API pairs have no contract" in seen[1][-1]["content"]
+    assert "These contracts were dropped" not in seen[1][-1]["content"]

@@ -225,7 +225,8 @@ def _scripted_toycodec_model(request):
             "claim": "decode(encode(d)) == d for str-to-str dicts",
             "evidence": [{"source": "README.md",
                           "excerpt": "for any dict `d` with str keys and str values, `decode(encode(d)) == d`."}],
-            "precondition": "isinstance(x, dict)", "equivalence": "exact", "status": "explicit"}]}
+            "precondition": "isinstance(x, dict)", "example_input": "{'a': 'b'}",
+            "equivalence": "exact", "status": "explicit"}]}
     elif system == HARNESS_SYSTEM:
         payload = {"adapter_source": "import toycodec\ndef forward(x):\n    return toycodec.encode(x)\n"
                                      "def backward(x):\n    return toycodec.decode(x)\n",

@@ -79,14 +79,24 @@ class LLMResult:
     cost_status: str = "confirmed"
 
     def json(self) -> dict:
-        """Parse the answer as a JSON object, tolerating a markdown fence around it."""
+        """Parse the answer as a JSON object, tolerating a markdown fence around it.
+
+        The answer as given is tried first: a string inside the object may itself hold a fence
+        (an evidence excerpt quoting a README code block), and cutting at it breaks the object."""
         text = self.text.strip()
+        candidates = [text]
         if fenced := JSON_FENCE.search(text):
-            text = fenced.group(1).strip()
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end == -1:
-            raise ValueError(f"no JSON object in model output: {self.text[:200]!r}")
-        return json.loads(text[start : end + 1])
+            candidates.append(fenced.group(1).strip())
+        error: ValueError | None = None
+        for candidate in candidates:
+            start, end = candidate.find("{"), candidate.rfind("}")
+            if start == -1 or end == -1:
+                continue
+            try:
+                return json.loads(candidate[start : end + 1])
+            except ValueError as exc:
+                error = exc
+        raise error or ValueError(f"no JSON object in model output: {self.text[:200]!r}")
 
 
 def split_reasoning(message: dict) -> tuple[str, str]:

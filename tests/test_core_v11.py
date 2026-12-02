@@ -18,7 +18,7 @@ from nightshift.contracts.runner import run_contract
 from nightshift.llm import Budget, BudgetExceeded, NemotronClient, ResponseCache
 from nightshift.llm.client import LLMResult
 from nightshift.pipeline.contracts_stage import (
-    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
+    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, DOMAIN_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
     build_documentation, literal_value, parse_contracts, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import (
@@ -68,13 +68,15 @@ def contract_payload(source="README.md"):
 
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
-                 ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None):
+                 ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None,
+                 outside_domain=False):
         self.calls, self.contexts = [], []
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
         self.decorated_keys, self.review_rejects = decorated_keys, review_rejects
         self.at_cap = at_cap  # None, "heeds" or "ignores": keep requesting tools past the call cap
         self.strategy_calls = 0
+        self.outside_domain = outside_domain  # reject the candidate as outside the documented domain
 
     def __call__(self, request):
         body = json.loads(request.content)
@@ -85,6 +87,8 @@ class ScriptedCore:
             context = json.loads(body["messages"][1]["content"].split("\nPropose", 1)[0])
             remote = [d["source"] for d in context["documents"] if d["source"].startswith("https://")]
             payload = contract_payload(remote[0] if remote else "README.md")
+        elif system == DOMAIN_SYSTEM:
+            payload = {"rule": "'\\\\' not in x", "evidence": [{"source": "README.md", "excerpt": PROMISE}]}
         elif system == HARNESS_SYSTEM:
             self.strategy_calls += 1
             bad = self.always_broken or self.broken_first and self.strategy_calls == 1
@@ -115,6 +119,8 @@ class ScriptedCore:
             else:
                 payload = {"verdict": self.decision, "reason": "Decision cites the recorded control, pinned docs and replays.",
                            "check_ids": [0] if self.no_tools else [0, 1, 2, 3, 4]}
+                if self.outside_domain:
+                    payload["outside_domain"] = True
             if self.decorated_keys:  # as Nemotron Super VL wrote them on NVIDIA's API
                 payload = {f":{key}": value for key, value in payload.items()}
         else:
@@ -224,6 +230,86 @@ async def test_core_end_to_end_real_contract_tools_and_v1(core_repo, tmp_path, m
     assert (run_dir / "investigations/f1.json").exists()
     assert len(json.loads((run_dir / "rejected.json").read_text())) == (decision == "reject")
     assert len(json.loads((run_dir / "unresolved.json").read_text())) == (decision == "unresolved")
+
+
+@respx.mock
+async def test_an_input_rejected_as_outside_the_domain_narrows_the_next_campaign(core_repo, tmp_path):
+    # Seen live on iniparser: both variants shrank to whitespace section names the README excludes,
+    # so the in-domain defect (values losing their spaces) was never reached.
+    script = ScriptedCore(decision="reject", outside_domain=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    [finding] = payload["findings"]
+    assert finding["status"] == "rejected" and finding["contract"]["version"] == 1
+    [revised] = payload["contracts"]
+    assert revised["version"] == 2 and revised["supersedes"] == finding["contract"]["hash"]
+    assert revised["precondition"] == "(isinstance(x, str)) and ('\\\\' not in x)"
+    [refinement] = [c["domain_refinement"] for c in payload["campaigns"] if "domain_refinement" in c]
+    assert refinement["refined"] is True and refinement["contract_hash"] == revised["hash"]
+    # variants_per_target is 1, so the narrowed contract gets one extra variant, and only one.
+    assert {c["variant"] for c in payload["campaigns"]} == {0, 1}
+    assert all(c["contract_hash"] == revised["hash"] for c in payload["campaigns"] if c["variant"] == 1)
+    for messages in script.contexts:
+        if messages[0]["content"] == DOMAIN_SYSTEM:  # documentation only, like contract extraction
+            joined = json.dumps(messages)
+            assert BODY_SENTINEL not in joined and "Decision cites" not in joined
+
+
+@respx.mock
+@pytest.mark.parametrize("decision, outside", [("reject", False), ("accept", True)])
+async def test_only_an_outside_domain_rejection_narrows_the_contract(core_repo, tmp_path, decision, outside):
+    script = ScriptedCore(decision=decision, outside_domain=outside)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["contracts"][0]["version"] == 1
+    assert not any(messages[0]["content"] == DOMAIN_SYSTEM for messages in script.contexts)
+
+
+@respx.mock
+@pytest.mark.parametrize("first_rule, refusal", [
+    ("len(x) > 0", "the rule must be False for 'a\\\\b'"),
+    ("len(x) < 0", "with the rule the precondition accepts no input"),
+    ("x[0] == 'q' and all(c for c in y)", "refers to x, y"),
+])
+async def test_a_rule_must_exclude_the_input_and_still_accept_some(core_repo, tmp_path, first_rule, refusal):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import refine_domain
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0]
+    evidence = [{"source": "README.md", "excerpt": PROMISE}]
+    replies = [{"rule": first_rule, "evidence": evidence},
+               {"rule": "'\\\\' not in s", "evidence": evidence}]
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(replies[len(seen) - 1])}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        revised, _ = await refine_domain(client, contract, bundle, repr("a\\b"), control_input=repr("ok"),
+                                         namespace="t")
+    finally:
+        await client.aclose()
+    assert refusal in seen[1][-1]["content"]
+    assert revised.version == 2 and revised.contract_id == contract.contract_id
+    assert revised.precondition == "(isinstance(x, str)) and ('\\\\' not in x)"
+    assert revised.revision_reason.startswith("review judged 'a\\\\b' outside the documented domain")
+    with pytest.raises(ValueError, match="cannot set"):
+        contract.revise("r", version=3)
 
 
 @respx.mock

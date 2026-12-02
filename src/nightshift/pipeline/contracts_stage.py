@@ -266,8 +266,15 @@ def validate_predicate(expression: str):
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as exc:
-        raise ValueError(f"precondition is not a valid Python expression ({exc.msg}); write one expression "
-                         "and check that every bracket is closed") from exc
+        where = ""
+        if exc.lineno == 1 and exc.offset and 0 < exc.offset <= len(expression):
+            # Name the spot: "'(' was never closed" alone never told the model which bracket.
+            at = exc.offset - 1
+            where = f" at column {exc.offset}: {expression[max(0, at - 16):at]!r} then {expression[at:at + 40]!r}"
+        raise ValueError(f"precondition is not a valid Python expression ({exc.msg}{where}); write one expression "
+                         "and check that every bracket is closed. Rather than nest all(...) inside all(...), write "
+                         "flat checks joined with `and`, using one generator with two for clauses for nested "
+                         "values, e.g. all(... for s in x.values() for k, v in s.items())") from exc
     method_calls = {id(node.func) for node in ast.walk(tree)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
     for node in ast.walk(tree):
@@ -350,6 +357,7 @@ _QUOTE_MARKS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u20
 # Markdown markers at the start of a line: bullets, numbered items, headings and block quotes.
 _LINE_MARKERS = re.compile(r"(?m)^([ \t]*)([-+*>]|#{1,6}|\d{1,3}[.)])(?=[ \t])")
 _ESCAPED_WHITESPACE = re.compile(r"\\([nrt])")
+_INLINE_BULLET = re.compile(r"(?<=\s)(?:-|\d{1,3}[.)])(?=\s)")
 # Words that limit a guarantee to part of its input type; such a guarantee cannot have precondition True.
 _QUALIFIED_DOMAIN = re.compile(r"\b(supported|valid|well-formed)\b", re.IGNORECASE)
 _UNESCAPED = {"n": "\n", "r": "\r", "t": "\t"}
@@ -387,9 +395,12 @@ def locate_quote(document: str, quote: str) -> str | None:
     if quote in document:
         return quote
     haystack, positions = _normalized_with_positions(document)
-    candidates = list(dict.fromkeys((quote, _ESCAPED_WHITESPACE.sub(lambda m: _UNESCAPED[m.group(1)], quote))))
+    unescaped = _ESCAPED_WHITESPACE.sub(lambda m: _UNESCAPED[m.group(1)], quote)
+    candidates = list(dict.fromkeys((quote, unescaped, _INLINE_BULLET.sub(" ", unescaped))))
     # A model sometimes writes line breaks as the two characters backslash, n. Unescaping is tried
     # only after the quote as written, so a document that really shows "\n" still matches first.
+    # Last, a list flattened onto one line ("domain: - Section names ...", "it is: 1. an optional v"):
+    # its bullets and item numbers are markers too.
     for candidate in candidates:
         needle, _ = _normalized_with_positions(candidate)
         if len(needle) < 12:
@@ -410,6 +421,33 @@ def locate_quote(document: str, quote: str) -> str | None:
     return None
 
 
+def closest_passage(document: str, quote: str, *, limit: int = 400) -> str | None:
+    """The run of consecutive document lines most like `quote`, verbatim, or None if nothing is close.
+
+    Only feedback for a repair turn: evidence is still accepted through `locate_quote` alone."""
+    from difflib import SequenceMatcher
+
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    needle = _normalized_with_positions(quote)[0].lower()
+    lines = [m for m in re.finditer(r"[^\r\n]+", document) if m.group().strip()]
+    flat = [_normalized_with_positions(m.group())[0].lower() for m in lines]
+    best, best_score = None, 0.6
+    for start in range(len(lines)):
+        for end in range(start + 1, len(lines) + 1):
+            candidate = " ".join(flat[start:end])
+            matcher = SequenceMatcher(None, needle, candidate, autojunk=False)
+            if matcher.real_quick_ratio() > best_score and matcher.quick_ratio() > best_score:
+                if (score := matcher.ratio()) > best_score:
+                    best, best_score = (start, end), score
+            if len(candidate) > 1.5 * len(needle) + 80:
+                break
+    if best is None:
+        return None
+    passage = document[lines[best[0]].start():lines[best[1] - 1].end()].strip()
+    return passage if len(passage) <= limit else passage[:limit].rstrip() + " …"
+
+
 def _document_for(bundle: DocumentationBundle, reference) -> Document | None:
     if not isinstance(reference, str):
         return None
@@ -418,6 +456,30 @@ def _document_for(bundle: DocumentationBundle, reference) -> Document | None:
         matches = [d for d in bundle.documents.values() if d.content_hash == reference]
         document = matches[0] if len(matches) == 1 else None
     return document
+
+
+def _cited_evidence(items, bundle: DocumentationBundle) -> tuple[list[Evidence], dict[str, str]]:
+    """Evidence records for quoted excerpts, each the document's own text, and the cited documents."""
+    if not isinstance(items, list):
+        raise ValueError("evidence must be a list of {source, excerpt} objects")
+    evidence, cited = [], {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("each evidence item must be a {source, excerpt} object")
+        doc = _document_for(bundle, item.get("source"))
+        if doc is None:
+            raise ValueError(f"evidence source {str(item.get('source'))[:80]!r} is not a supplied document; "
+                             "use the document's `source` value, e.g. README.md")
+        quote = locate_quote(doc.text, item.get("excerpt"))
+        if quote is None:
+            near = closest_passage(doc.text, item.get("excerpt"))
+            hint = (f"; the closest passage in {doc.source} reads {near!r}: quote it, or a part of it, exactly as "
+                    "written, keeping any heading or list marker you include and adding no words") if near else ""
+            raise ValueError(f"excerpt {str(item.get('excerpt'))[:120]!r} does not appear in {doc.source}"
+                             f"{hint or '; copy the supporting sentence verbatim'}")
+        evidence.append(Evidence(doc.source, quote, doc.content_hash, doc.retrieved))
+        cited[doc.source] = doc.text
+    return evidence, cited
 
 
 def parse_contracts(payload: dict, bundle: DocumentationBundle, package: str, maximum: int,
@@ -475,27 +537,21 @@ def _parse_contract(value: dict, bundle: DocumentationBundle, package: str, seen
                          f"it does not mention {', '.join(unnamed)}. Input restrictions go in the precondition")
     if value.get("package_revision", bundle.revision) != bundle.revision:
         raise ValueError("model cannot change the pinned package revision")
-    evidence, cited = [], {}
-    for item in value.get("evidence", []):
-        doc = _document_for(bundle, item.get("source"))
-        if doc is None:
-            raise ValueError(f"evidence source {str(item.get('source'))[:80]!r} is not a supplied document; "
-                             "use the document's `source` value, e.g. README.md")
-        quote = locate_quote(doc.text, item.get("excerpt"))
-        if quote is None:
-            raise ValueError(f"excerpt {str(item.get('excerpt'))[:120]!r} does not appear in {doc.source}; "
-                             "copy the supporting sentence verbatim")
-        evidence.append(Evidence(doc.source, quote, doc.content_hash, doc.retrieved))
-        cited[doc.source] = doc.text
+    evidence, cited = _cited_evidence(value.get("evidence", []), bundle)
     if not evidence:
         raise ValueError("contract needs source-backed evidence")
-    if value["family"] == "roundtrip":
-        forward, backward = (api.rsplit(".", 1)[-1] for api in apis)
-        # The whole cited documents: an excerpt may describe the APIs without stating the roundtrip.
-        stated = " ".join([e.excerpt for e in evidence] + list(cited.values())).replace("`", "")
+    forward, backward = (api.rsplit(".", 1)[-1] for api in apis)
+    # The whole cited documents: an excerpt may describe the APIs without stating the roundtrip.
+    stated = " ".join([e.excerpt for e in evidence] + list(cited.values())).replace("`", "")
 
-        def nests(outer, inner):
-            return re.search(rf"(?<!\w){re.escape(outer)}\s*\(\s*(?:[\w.]+\.)?{re.escape(inner)}\s*\(", stated)
+    def nests(outer, inner):
+        return re.search(rf"(?<!\w){re.escape(outer)}\s*\(\s*(?:[\w.]+\.)?{re.escape(inner)}\s*\(", stated)
+    if value["family"] == "equivalent" and (nests(forward, backward) or nests(backward, forward)):
+        outer, inner = (forward, backward) if nests(forward, backward) else (backward, forward)
+        raise ValueError(f"the documentation states {outer}({inner}(...)): {inner} and {outer} are a documented "
+                         "roundtrip, not two APIs that return the same result, so this pair's contract is family "
+                         f"roundtrip with apis [{inner!r} first, then {outer!r}]")
+    if value["family"] == "roundtrip":
         if nests(forward, backward) and not nests(backward, forward):
             raise ValueError(f"the documentation states {forward}({backward}(...)), so the documented roundtrip's apis are "
                              f"[{apis[1]!r}, {apis[0]!r}] (the inner call first); a roundtrip in the order the "
@@ -518,8 +574,11 @@ def _parse_contract(value: dict, bundle: DocumentationBundle, package: str, seen
         results = precondition_results(predicate, examples + list(PRECONDITION_PROBES))
         if True not in results:
             shown = f"example_input {example[:200]!r} or " if examples else ""
+            # A NameError (a generator's variable used outside it) reads as "accepts no input" unless named.
+            raised = next((r for r in results if isinstance(r, str)), None)
             raise ValueError(f"precondition {predicate!r} accepts no input: it is not True for {shown}any simple "
-                             "non-empty str, dict, list or number; fix the precondition")
+                             "non-empty str, dict, list or number" + (f"; evaluating it raised {raised}" if raised else "")
+                             + "; fix the precondition")
     return Contract(identifier, package, bundle.revision, value["family"], tuple(apis),
                     value["claim"], tuple(evidence), precondition=predicate,
                     equivalence=value.get("equivalence", "exact"), status=value.get("status", "explicit"),
@@ -545,9 +604,11 @@ async def extract_contracts(client, bundle: DocumentationBundle, package: str, m
     dropped = list(attempt_rejections)
     covered = {frozenset(c.apis) for c in contracts or ()}
     uncovered = [" and ".join(hint["apis"]) for hint in bundle.pair_hints if frozenset(hint["apis"]) not in covered]
-    if contracts is not None and (dropped or uncovered) and len(contracts) < maximum:
+    if (contracts is None and dropped) or (contracts is not None and (dropped or uncovered) and len(contracts) < maximum):
         # Proposals were dropped or a hinted pair was skipped: one repair turn may recover them; keep
-        # whichever list is better. Anything added still has to pass every check above.
+        # whichever list is better. Anything added still has to pass every check above. This turn also
+        # runs when every proposal was refused: a first answer with no evidence used up the bounded
+        # repair, and the second's only flaw was one unclosed bracket (iniparser, twice).
         notes = ["These contracts were dropped:\n" + "\n".join(dropped)] if dropped else []
         if uncovered:
             notes.append("These API pairs have no contract: " + "; ".join(uncovered) + ". Add one for each pair whose "
@@ -558,7 +619,7 @@ async def extract_contracts(client, bundle: DocumentationBundle, package: str, m
         retried, retry_trace = await call_fixed_role(client, "lightning", "contract", repair, parse,
                                                      max_tokens=4096, variant=2, namespace=namespace)
         trace.extend(retry_trace)
-        if retried is not None and (len(retried), -len(attempt_rejections)) > (len(contracts), -len(dropped)):
+        if retried is not None and (len(retried), -len(attempt_rejections)) > (len(contracts or ()), -len(dropped)):
             contracts, dropped = retried, list(attempt_rejections)
     if rejected is not None:
         rejected.extend(dropped)

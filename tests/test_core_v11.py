@@ -935,6 +935,41 @@ async def test_dropped_contracts_get_one_repair_turn(core_repo, tmp_path):
     assert "accepts no input" in seen[1][-1]["content"]
 
 
+@respx.mock
+@pytest.mark.parametrize("third_is_fixed", [True, False])
+async def test_when_every_contract_is_refused_twice_one_repair_turn_follows(core_repo, tmp_path, third_is_fixed):
+    # Seen live on iniparser: no evidence at all, then a precondition with one unclosed bracket.
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import extract_contracts
+
+    [good] = contract_payload()["contracts"]
+    unclosed = {**good, "precondition": "isinstance(x, str) and all(c != '\\x00' for c in x"}
+    replies = [[{**good, "evidence": []}], [unclosed], [good if third_is_fixed else unclosed], [good]]
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        content = json.dumps({"contracts": replies[len(seen) - 1]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    dropped = []
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "reviewlib", 1, namespace="t", rejected=dropped)
+    finally:
+        await client.aclose()
+    assert len(seen) == 3  # bounded: the turn is not repeated
+    assert "'(' was never closed at column 27" in seen[2][-1]["content"]
+    if third_is_fixed:
+        assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip"] and dropped == []
+    else:
+        assert contracts is None and "was never closed" in dropped[0]
+
+
 def test_too_many_proposals_keep_the_first_valid_ones(core_repo):
     bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
     [good] = contract_payload()["contracts"]
@@ -1090,12 +1125,73 @@ def test_a_roundtrip_in_the_undocumented_order_is_rejected(core_repo):
         parse_contracts({"contracts": [reversed_order]}, bundle, "reviewlib", 1)
 
 
+@pytest.mark.parametrize("apis", [["reviewlib.encode", "reviewlib.decode"], ["reviewlib.decode", "reviewlib.encode"]])
+def test_a_documented_roundtrip_pair_is_not_accepted_as_equivalent(core_repo, apis):
+    # Seen live: "loads_ini and dumps_ini are inverse functions" filed as equivalent, i.e. f(x) == g(x).
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]  # PROMISE states decode(encode(x)) returns x
+    as_equivalent = {**record, "family": "equivalent", "apis": apis}
+    with pytest.raises(ValueError, match=r"the documentation states decode\(encode\(...\)\): encode and decode are a "
+                                         r"documented roundtrip"):
+        parse_contracts({"contracts": [as_equivalent]}, bundle, "reviewlib", 1)
+
+
 def test_quotes_may_differ_from_the_document_only_in_spacing():
     from nightshift.pipeline.contracts_stage import locate_quote
 
     document = "Canonical form: `alpha`→`a`,\n`beta`→`b`."
     assert locate_quote(document, "Canonical form: alpha → a, beta → b.") == document
     assert locate_quote(document, "Canonical form: alpha → b, beta → a.") is None
+
+
+SUPPORTED_DOMAIN = ("## Guarantees\n\nRead back exactly.\n\nSupported domain:\n\n"
+                    "- Keys are non-empty strings with no `=`.\n- Values have no line breaks.\n\nSee also the FAQ.\n")
+
+
+def test_a_list_flattened_onto_one_line_is_still_the_document_text():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    found = locate_quote(SUPPORTED_DOMAIN, "Supported domain: - Keys are non-empty strings with no =. - Values have no line breaks.")
+    assert found == "Supported domain:\n\n- Keys are non-empty strings with no `=`.\n- Values have no line breaks."
+    assert locate_quote(SUPPORTED_DOMAIN, "Supported keys are non-empty strings with no =.") is None
+
+
+def test_a_numbered_list_flattened_onto_one_line_is_still_the_document_text():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "A string is supported when it is:\n\n1. an optional `v` prefix,\n2. a release.\n"
+    found = locate_quote(document, "A string is supported when it is: 1. an optional v prefix, 2. a release.")
+    assert found == document.strip()
+    assert locate_quote(document, "A string is supported when it is: an optional w prefix") is None
+
+
+def test_a_precondition_that_raises_names_the_error(core_repo):
+    # Seen live on iniparser, three times: `for k in x[s].keys()` outside the generator that binds s.
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    scoped = {**record, "precondition": "isinstance(x, str) and all(c for c in x) and all(c for c in c)"}
+    with pytest.raises(ValueError, match="accepts no input.*evaluating it raised NameError: name 'c' is not defined"):
+        parse_contracts({"contracts": [scoped]}, bundle, "reviewlib", 1)
+
+
+def test_a_misquoted_excerpt_is_refused_with_the_passage_it_was_closest_to(core_repo):
+    # Seen live: "Supported domain:" and its first bullet merged into "Supported section names ...",
+    # twice, because the refusal never showed the model the text it had misquoted.
+    from nightshift.pipeline.contracts_stage import closest_passage, locate_quote
+
+    misquote = "Supported keys are non-empty strings with no =. Values have no line breaks."
+    near = closest_passage(SUPPORTED_DOMAIN, misquote)
+    assert near == "Supported domain:\n\n- Keys are non-empty strings with no `=`.\n- Values have no line breaks."
+    assert locate_quote(SUPPORTED_DOMAIN, near) == near
+    assert closest_passage(SUPPORTED_DOMAIN, "The frobnicator caches every request for ten minutes.") is None
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = contract_payload()["contracts"]
+    source = record["evidence"][0]["source"]
+    sentence = bundle.documents[source].text.strip().splitlines()[-1]
+    garbled = {**record, "evidence": [{"source": source, "excerpt": "Also, " + sentence.lower()}]}
+    with pytest.raises(ValueError, match="the closest passage in .* reads"):
+        parse_contracts({"contracts": [garbled]}, bundle, "reviewlib", 1)
 
 
 @respx.mock

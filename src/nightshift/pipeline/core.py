@@ -202,7 +202,8 @@ async def run_core(config, client, sandbox, *, tavily=None):
                         (finding_dir / "discovery.py").write_text(code)
                         tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
                                                 python=config.python, tavily=tavily, online_lookup=config.online_lookup,
-                                                airgapped=config.airgapped, repo_url=config.repo_url)
+                                                airgapped=config.airgapped, repo_url=config.repo_url,
+                                                documents=bundle.documents)
                         investigations[identifier] = tools
                         tools.on_update = checkpoint
                         investigation = await investigate_candidate(client, tools, outcome, namespace=namespace)

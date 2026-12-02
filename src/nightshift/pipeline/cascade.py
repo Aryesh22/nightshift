@@ -67,10 +67,16 @@ async def call_with_cascade(
     return None, trace
 
 
+REPAIR_NOTE = "Repair the harness/output only; preserve the frozen claim."
+
+
 async def call_fixed_role(client, tier: str, stage: str, messages: list[dict], parse,
                           *, verify=None, attempts: int = 1, max_tokens: int = 2048,
-                          thinking: int = 0, variant: int = 0, namespace: str = ""):
-    """Bounded repair on one fixed model. Core never consults or trains the router."""
+                          thinking: int = 0, variant: int = 0, namespace: str = "",
+                          repair_note: str = REPAIR_NOTE):
+    """Bounded repair on one fixed model. Core never consults or trains the router.
+
+    `repair_note` opens the repair turn; stages whose output is not a harness pass their own."""
     from nightshift.report import RouteStep as CoreRouteStep
 
     if attempts not in {1, 2}:
@@ -79,7 +85,7 @@ async def call_fixed_role(client, tier: str, stage: str, messages: list[dict], p
     for attempt in range(attempts):
         context = [*messages]
         if feedback:
-            context.append({"role": "user", "content": "Repair the harness/output only; preserve the frozen claim.\n" + feedback})
+            context.append({"role": "user", "content": repair_note + "\n" + feedback})
         result = await client.chat(tier, context, stage=stage, thinking=thinking, max_tokens=max_tokens,
                                    temperature=0.2, json_mode=True, variant=variant + attempt,
                                    namespace=namespace)

@@ -1,10 +1,12 @@
+import json
+
 import httpx
 import pytest
 import respx
 
 from nightshift.config import Settings, build_models
 from nightshift.llm import Budget, BudgetExceeded, NemotronClient, ResponseCache, cost_usd
-from nightshift.llm.client import split_reasoning
+from nightshift.llm.client import LLMResult, split_reasoning
 
 # Budget behaviour only means something with real prices, so these tests use the paid profile.
 MODELS = build_models("paid")
@@ -102,6 +104,36 @@ def test_concurrent_reservations_cannot_overshoot():
 )
 def test_split_reasoning(message, expected):
     assert split_reasoning(message) == expected
+
+
+def _answer(text):
+    return LLMResult("lightning", "m", 0, text, "", 0, 0, 0.0, False, "stop")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": 1}',
+        '```json\n{"a": 1}\n```',
+        'Here it is:\n```\n{"a": 1}\n```\nDone.',
+        'Sure. {"a": 1}',
+    ],
+)
+def test_json_answer_with_or_without_a_fence(text):
+    assert _answer(text).json() == {"a": 1}
+
+
+def test_json_answer_keeps_a_fence_quoted_inside_a_string():
+    # An evidence excerpt quoting a README code block: cutting at its fence broke the object.
+    excerpt = '```python\ndata = {"server": {"host": "example.org"}}\nassert loads_ini(dumps_ini(data)) == data\n```'
+    payload = {"contracts": [{"contract_id": "c0", "evidence": [{"source": "README.md", "excerpt": excerpt}]}]}
+    assert _answer(json.dumps(payload)).json() == payload
+    assert _answer("```json\n" + json.dumps(payload) + "\n```").json() == payload
+
+
+def test_json_answer_without_an_object_is_refused():
+    with pytest.raises(ValueError):
+        _answer("no object here").json()
 
 
 async def _no_sleep(_):

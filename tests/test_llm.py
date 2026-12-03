@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -291,3 +292,43 @@ async def test_per_minute_limit_waits_longer_then_reports_the_reason(client, mon
     with pytest.raises(RateLimited, match="free-models-per-min"):
         await client.chat("lightning", [{"role": "user", "content": "q"}], stage="s")
     assert waits == [15, 30, 60, 60]
+
+
+@respx.mock
+async def test_a_json_reply_stuck_in_whitespace_is_asked_again_without_the_json_constraint(client):
+    # Seen in every evaluation run: '{"rule": "all(k != \'=\' for k in x), ' then whitespace to max_tokens.
+    stuck = completion('{"rule": "all(k != \'=\' for k in x), ' + " \n" * 300)
+    stuck["choices"][0]["finish_reason"] = "length"
+    route = respx.post(LIGHTNING_URL).mock(side_effect=[httpx.Response(200, json=stuck),
+                                                        httpx.Response(200, json=completion('{"rule": null}'))])
+    result = await client.chat("lightning", [{"role": "user", "content": "q"}], stage="domain", json_mode=True)
+    assert result.json() == {"rule": None} and route.call_count == 2
+    first, second = (json.loads(call.request.content) for call in route.calls)
+    assert first["response_format"] == {"type": "json_object"} and "response_format" not in second
+
+
+@respx.mock
+async def test_an_ordinary_truncated_reply_is_not_asked_again(client):
+    cut = completion('{"rule": "all(k != \'=\' for k in x' + "x" * 300, completion_tokens=100)
+    cut["choices"][0]["finish_reason"] = "length"
+    route = respx.post(LIGHTNING_URL).mock(return_value=httpx.Response(200, json=cut))
+    await client.chat("lightning", [{"role": "user", "content": "q"}], stage="domain", json_mode=True)
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_a_request_that_never_completes_is_abandoned_at_the_deadline_and_retried(client, monkeypatch):
+    # An evaluation sat two hours on one call: httpx's read timeout bounds only the gap between bytes.
+    monkeypatch.setattr("nightshift.llm.client.REQUEST_DEADLINE_S", 0.05)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    calls = []
+
+    async def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            await asyncio.Event().wait()  # the provider never answers
+        return httpx.Response(200, json=completion("ok"))
+
+    respx.post(LIGHTNING_URL).mock(side_effect=respond)
+    result = await client.chat("lightning", [{"role": "user", "content": "q"}], stage="t")
+    assert result.text == "ok" and len(calls) == 2

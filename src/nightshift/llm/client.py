@@ -21,6 +21,9 @@ from nightshift.llm.cache import ResponseCache, cache_key
 
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 MAX_RETRY_AFTER_S = 60.0
+# Wall-clock limit for one request. httpx's read timeout only bounds the gap between bytes, so a provider
+# that holds the connection open blocked an evaluation for two hours on one call.
+REQUEST_DEADLINE_S = 300.0
 THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
@@ -77,6 +80,7 @@ class LLMResult:
     cached: bool
     finish_reason: str | None
     cost_status: str = "confirmed"
+    trailing_space: int = 0  # whitespace characters the raw reply ended with, before stripping
 
     def json(self) -> dict:
         """Parse the answer as a JSON object, tolerating a markdown fence around it.
@@ -97,6 +101,11 @@ class LLMResult:
             except ValueError as exc:
                 error = exc
         raise error or ValueError(f"no JSON object in model output: {self.text[:200]!r}")
+
+
+def stuck_in_whitespace(result: LLMResult) -> bool:
+    """The reply hit max_tokens while emitting only whitespace at the end."""
+    return result.finish_reason == "length" and result.trailing_space >= 100
 
 
 def split_reasoning(message: dict) -> tuple[str, str]:
@@ -159,7 +168,18 @@ class NemotronClient:
         self.max_retries = max_retries
         self._limits = {tier: asyncio.Semaphore(s.max_concurrency) for tier, s in self.models.items()}
 
-    async def chat(
+    async def chat(self, tier: str, messages: list[dict], *, json_mode: bool = False, **options) -> LLMResult:
+        """`variant` lets callers draw distinct samples that are still cached on re-runs.
+
+        JSON-constrained decoding sometimes loops on whitespace after the model leaves a string open,
+        until max_tokens (2 to 7 replies in every evaluation run). Such a reply is asked once more without
+        the constraint; LLMResult.json() still finds the object in free text."""
+        result = await self._chat(tier, messages, json_mode=json_mode, **options)
+        if json_mode and stuck_in_whitespace(result):
+            result = await self._chat(tier, messages, json_mode=False, **options)
+        return result
+
+    async def _chat(
         self,
         tier: str,
         messages: list[dict],
@@ -173,7 +193,6 @@ class NemotronClient:
         namespace: str = "",
         retry_limit: int | None = None,
     ) -> LLMResult:
-        """`variant` lets callers draw distinct samples that are still cached on re-runs."""
         spec = self.models[tier]
         retries = self.max_retries if retry_limit is None else retry_limit
         if type(retries) is not int or not 0 <= retries <= self.max_retries:
@@ -277,7 +296,10 @@ class NemotronClient:
     async def _post(self, spec: ModelSpec, body: dict) -> dict:
         url = spec.base_url.rstrip("/") + "/chat/completions"
         headers = {"Authorization": f"Bearer {self.settings.api_key}", "X-Title": "Nightshift"}
-        resp = await self.http.post(url, json=body, headers=headers)
+        try:
+            resp = await asyncio.wait_for(self.http.post(url, json=body, headers=headers), REQUEST_DEADLINE_S)
+        except asyncio.TimeoutError as exc:  # a transport failure: whether it was billed is unknown, so retried
+            raise httpx.ReadTimeout(f"no complete response within {REQUEST_DEADLINE_S:.0f} s") from exc
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict) and not data.get("choices") and isinstance(data.get("error"), dict):
@@ -310,6 +332,7 @@ class NemotronClient:
             cost_usd=0.0 if cached else billed,
             cached=cached,
             finish_reason=choice.get("finish_reason"),
+            trailing_space=len(raw := str(choice["message"].get("content") or "")) - len(raw.rstrip()),
         )
 
     async def aclose(self) -> None:

@@ -69,7 +69,7 @@ def contract_payload(source="README.md"):
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
                  ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None,
-                 outside_domain=False):
+                 outside_domain=False, domain_null_first=False, varied_strategies=False):
         self.calls, self.contexts = [], []
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
@@ -77,6 +77,8 @@ class ScriptedCore:
         self.at_cap = at_cap  # None, "heeds" or "ignores": keep requesting tools past the call cap
         self.strategy_calls = 0
         self.outside_domain = outside_domain  # reject the candidate as outside the documented domain
+        self.domain_null_first, self.domain_calls = domain_null_first, 0
+        self.varied_strategies = varied_strategies  # later harnesses fail on another backslash input
 
     def __call__(self, request):
         body = json.loads(request.content)
@@ -88,12 +90,16 @@ class ScriptedCore:
             remote = [d["source"] for d in context["documents"] if d["source"].startswith("https://")]
             payload = contract_payload(remote[0] if remote else "README.md")
         elif system == DOMAIN_SYSTEM:
-            payload = {"rule": "'\\\\' not in x", "evidence": [{"source": "README.md", "excerpt": PROMISE}]}
+            self.domain_calls += 1
+            payload = ({"rule": None} if self.domain_null_first and self.domain_calls == 1 else
+                       {"rule": "'\\\\' not in x", "evidence": [{"source": "README.md", "excerpt": PROMISE}]})
         elif system == HARNESS_SYSTEM:
             self.strategy_calls += 1
             bad = self.always_broken or self.broken_first and self.strategy_calls == 1
+            strategy = (STRATEGY.replace("chr(92)", "'a' + chr(92)")
+                        if self.varied_strategies and self.strategy_calls > 1 else STRATEGY)
             payload = {"adapter_source": ADAPTER.replace("reviewlib.encode(x)", "missing_helper(x)") if bad else ADAPTER,
-                       "strategy_source": STRATEGY, "control_input": repr("ok")}
+                       "strategy_source": strategy, "control_input": repr("ok")}
         elif system == ADAPTER_REVIEW_SYSTEM:
             payload = ({"approved": False, "reason": "The strategy generates values outside the contract domain."}
                        if self.review_rejects else
@@ -261,6 +267,46 @@ async def test_an_input_rejected_as_outside_the_domain_narrows_the_next_campaign
 
 
 @respx.mock
+async def test_a_failed_domain_narrowing_gets_one_more_chance(core_repo, tmp_path):
+    # toycodec: the first rule had an unmatched bracket, the second variant shrank to '\x85' after '\r',
+    # and with one attempt per contract the in-domain bug was never reached.
+    script = ScriptedCore(decision="reject", outside_domain=True, domain_null_first=True, varied_strategies=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(replace(core_config(core_repo, tmp_path, airgapped=True), variants_per_target=2),
+                                       client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    refinements = [c["domain_refinement"]["refined"] for c in payload["campaigns"] if "domain_refinement" in c]
+    assert refinements == [False, True] and script.domain_calls == 2
+    assert [f["status"] for f in payload["findings"]] == ["rejected", "rejected"]
+    assert payload["contracts"][0]["version"] == 2
+    # The success came on the last of two variants, so one more ran, on the narrowed contract.
+    assert {c["variant"] for c in payload["campaigns"]} == {0, 1, 2}
+    assert all(c["contract_hash"] == payload["contracts"][0]["hash"] for c in payload["campaigns"] if c["variant"] == 2)
+
+
+@respx.mock
+async def test_the_same_out_of_domain_input_again_gets_the_second_narrowing_attempt(core_repo, tmp_path):
+    # toycodec: the second variant shrank to the same {'0': '\r'}, a duplicate, so the second attempt never ran.
+    script = ScriptedCore(decision="reject", outside_domain=True, domain_null_first=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(replace(core_config(core_repo, tmp_path, airgapped=True), variants_per_target=2),
+                                       client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    rows = [c for c in payload["campaigns"] if "domain_refinement" in c]
+    assert [c["domain_refinement"]["refined"] for c in rows] == [False, True] and script.domain_calls == 2
+    assert rows[1]["duplicate_of"] == "f1" and len(payload["findings"]) == 1
+    assert {c["variant"] for c in payload["campaigns"]} == {0, 1, 2}
+
+
+@respx.mock
 @pytest.mark.parametrize("decision, outside", [("reject", False), ("accept", True)])
 async def test_only_an_outside_domain_rejection_narrows_the_contract(core_repo, tmp_path, decision, outside):
     script = ScriptedCore(decision=decision, outside_domain=outside)
@@ -278,7 +324,9 @@ async def test_only_an_outside_domain_rejection_narrows_the_contract(core_repo, 
 @pytest.mark.parametrize("first_rule, refusal", [
     ("len(x) > 0", "the rule must be False for 'a\\\\b'"),
     ("len(x) < 0", "with the rule the precondition accepts no input"),
-    ("x[0] == 'q' and all(c for c in y)", "refers to x, y"),
+    ("x[0] == 'q' and all(c for c in y)", "refers to y, which nothing defines"),
+    # toycodec: the existing key restriction, restated, while the value broke the value one.
+    ("isinstance(s, str)", "that rule is already part of the precondition, so it excludes nothing new"),
 ])
 async def test_a_rule_must_exclude_the_input_and_still_accept_some(core_repo, tmp_path, first_rule, refusal):
     from nightshift.config import build_models
@@ -883,9 +931,8 @@ async def test_harness_takes_a_json_control_value_checked_against_the_preconditi
 
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
     bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
-    payload = contract_payload()
-    payload["contracts"][0].update(precondition="isinstance(x, dict)", example_input="{'a': 'b'}")
-    contract = parse_contracts(payload, bundle, "reviewlib", 1)[0]
+    # Built directly: extraction would refuse a dict precondition for encode, which takes a str.
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], precondition="isinstance(x, dict)")
     client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
                             models=build_models("free"), max_retries=0)
     try:
@@ -1170,6 +1217,245 @@ async def test_contract_repair_turn_asks_for_evidence_not_a_frozen_claim(core_re
     assert "does not appear in README.md" in repair
 
 
+VERSIONS_README = ("# verlib\n\n```python\nfrom verlib import fast\n\nfast(\"9.9\")\ntry:\n    fast(\"x.y\")\n"
+                   "except ValueError:\n    pass\n```\n\n"
+                   "For every supported version string v, fast(v) == slow(v).\n\nExamples: `1.0`, `v2.3`, `1.2rc1`.\n\n"
+                   "Epochs are not supported, for example `1!2.0`.\n")
+
+
+def versions_bundle(tmp_path):
+    repo = tmp_path / "verlib-repo"
+    (repo / "verlib").mkdir(parents=True)
+    (repo / "verlib/__init__.py").write_text('def fast(v: str) -> str:\n    """Fast."""\n    return v\n\n'
+                                             'def slow(v: str) -> str:\n    """Slow."""\n    return v\n')
+    (repo / "README.md").write_text(VERSIONS_README)
+    return build_documentation(repo, "verlib", "a" * 40)[0]
+
+
+def versions_contract(precondition, example="1.0"):
+    claim = "For every supported version string v, fast(v) == slow(v)."
+    return {"contracts": [{"contract_id": "verlib.same", "family": "equivalent", "apis": ["verlib.fast", "verlib.slow"],
+                           "claim": claim, "evidence": [{"source": "README.md", "excerpt": claim}],
+                           "precondition": precondition, "example_input": example}]}
+
+
+def test_the_documentations_own_inputs_become_seeds(tmp_path):
+    # vercanon and iniparser: the README's own examples broke the guarantee, but random inputs
+    # reached out-of-domain strings first. An unquoted example_input is the string for a str API.
+    bundle = versions_bundle(tmp_path)
+    grammar = "isinstance(x, str) and re.fullmatch(r'v?[0-9.]+(rc[0-9]+)?', x)"
+    [contract] = parse_contracts(versions_contract(grammar), bundle, "verlib", 1)
+    assert contract.examples == ("'1.0'", "'9.9'", "'v2.3'", "'1.2rc1'")
+    # A documented input runs even where the precondition, an approximation, rejects it; last, though.
+    [narrower] = parse_contracts(versions_contract("isinstance(x, str) and 'rc' not in x", example="0.1rc1"),
+                                 bundle, "verlib", 1)
+    assert narrower.examples == ("'9.9'", "'1.0'", "'v2.3'", "'1.2rc1'")  # the model's own example needs it
+
+
+@pytest.mark.parametrize("claim, refused", [
+    ("for any mapping m with keys that are non-empty Python identifiers, parse(dump(m)) == m", True),
+    ("parse(dump(m)) returns m without losing characters", False),
+])
+def test_a_claim_that_restricts_its_input_needs_a_precondition(tmp_path, claim, refused):
+    # envcodec: the restrictions went into the claim and the precondition stayed True.
+    repo = tmp_path / "envlib-repo"
+    (repo / "envlib").mkdir(parents=True)
+    (repo / "envlib/__init__.py").write_text('def dump(m: dict) -> str:\n    """Dump."""\n    return ""\n\n'
+                                            'def parse(text: str) -> dict:\n    """Parse."""\n    return {}\n')
+    sentence = "For any mapping m, parse(dump(m)) == m."
+    (repo / "README.md").write_text(f"# envlib\n\n{sentence}\n")
+    bundle, _ = build_documentation(repo, "envlib", "a" * 40)
+    payload = {"contracts": [{"contract_id": "envlib.roundtrip", "family": "roundtrip", "apis": ["envlib.dump", "envlib.parse"],
+                              "claim": claim, "evidence": [{"source": "README.md", "excerpt": sentence}], "precondition": "True"}]}
+    if refused:
+        with pytest.raises(ValueError, match=r"the claim restricts its input \('non-empty'\), so the precondition cannot be True"):
+            parse_contracts(payload, bundle, "envlib", 1)
+    else:
+        assert parse_contracts(payload, bundle, "envlib", 1)[0].precondition == "True"
+
+
+@pytest.mark.parametrize("section, refused", [("codec", True), ("slugs", False)])
+def test_a_section_that_defines_the_domain_needs_a_precondition(tmp_path, section, refused):
+    # toycodec: "for any dict d with str keys and str values" was quoted, precondition True, while the
+    # same section's "Supported domain:" list excluded '=' in keys; Hypothesis shrank to {'=': ''}.
+    repo = tmp_path / "codec-repo"
+    (repo / "codec").mkdir(parents=True)
+    (repo / "codec/__init__.py").write_text("".join(f'def {n}(v: str) -> str:\n    """{n}."""\n    return v\n\n'
+                                                    for n in ("encode", "decode", "slow", "fast")))
+    guarantee = "Round-trip guarantee: for any str s, decode(encode(s)) == s."
+    equality = "For any str s, fast(s) == slow(s)."
+    (repo / "README.md").write_text(f"# codec\n\n## Codec\n\n{guarantee}\n\nSupported domain:\n\n- s must not contain `=`.\n\n"
+                                    f"## Slugs\n\n{equality}\n")
+    bundle, _ = build_documentation(repo, "codec", "a" * 40)
+    sentence, family, apis = ((guarantee, "roundtrip", ["codec.encode", "codec.decode"]) if section == "codec"
+                              else (equality, "equivalent", ["codec.fast", "codec.slow"]))
+    payload = {"contracts": [{"contract_id": "c", "family": family, "apis": apis, "claim": sentence,
+                              "evidence": [{"source": "README.md", "excerpt": sentence}], "precondition": "True"}]}
+    if refused:
+        with pytest.raises(ValueError, match=r"README.md defines this guarantee's domain \('Supported domain:'\)"):
+            parse_contracts(payload, bundle, "codec", 1)
+    else:
+        assert parse_contracts(payload, bundle, "codec", 1)[0].precondition == "True"
+
+
+def test_a_documented_equality_is_not_accepted_as_a_roundtrip(tmp_path):
+    # vercanon: "normalize_version(v) == canonical_version(v)" filed as a roundtrip.
+    bundle = versions_bundle(tmp_path)
+    payload = versions_contract("isinstance(x, str)")
+    payload["contracts"][0]["family"] = "roundtrip"
+    with pytest.raises(ValueError, match=r"states fast\(v\) == slow\(v\).*family equivalent, not roundtrip"):
+        parse_contracts(payload, bundle, "verlib", 1)
+
+
+def test_precondition_regexes_are_ascii_only(tmp_path):
+    # vercanon: \\d matched '\u0660', so '1\u0660.0' was generated and reported as a supported version.
+    from nightshift.pipeline.contracts_stage import precondition_results, predicate_over_x
+
+    rewritten = predicate_over_x(r"isinstance(v, str) and re.fullmatch(r'\d+(\.\d+)*', v.strip())")
+    assert rewritten.endswith("flags=re.ASCII)")
+    assert precondition_results(rewritten, [repr("1.0"), repr("1\u0660.0")]) == [True, False]
+    assert predicate_over_x("re.match('a', x, re.I | re.A)") == "re.match('a', x, re.I | re.A)"
+    assert predicate_over_x("re.search('a', x, re.I)") == "re.search('a', x, re.I | re.ASCII)"
+
+
+@respx.mock
+@pytest.mark.parametrize("family", ["equivalent", "roundtrip"])
+async def test_when_no_precondition_survives_repair_the_documented_inputs_are_still_tested(tmp_path, family):
+    # vercanon, two runs: a precondition in prose, then none, then an unmatched bracket; the task stopped.
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import NO_PRECONDITION, extract_contracts
+
+    bundle = versions_bundle(tmp_path)
+    payload = versions_contract("v is a supported version string")
+    payload["contracts"][0]["family"] = family  # a roundtrip for a documented equality fails other checks too
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    dropped = []
+    try:
+        contracts, _ = await extract_contracts(client, bundle, "verlib", 1, namespace="t", rejected=dropped)
+    finally:
+        await client.aclose()
+    assert len(seen) == 3 and dropped
+    if family == "roundtrip":
+        assert contracts is None
+    else:
+        [contract] = contracts
+        # Only the type: a control of that type can then show the harness works.
+        assert contract.precondition == "isinstance(x, str)" and contract.revision_reason == NO_PRECONDITION
+        assert contract.examples == ("'9.9'", "'1.0'", "'v2.3'", "'1.2rc1'")
+        assert "not a valid Python expression" in dropped[0]
+
+
+@pytest.mark.parametrize("examples, kind", [(("'ok'", repr("a\\b")), "violation"), (("'ok'",), "passed")])
+async def test_a_documented_inputs_only_contract_runs_just_those_inputs(core_repo, examples, kind):
+    from nightshift.pipeline.contracts_stage import NO_PRECONDITION
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    # STRATEGY also generates chr(92), which this precondition admits: only the seeds may run.
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], precondition="isinstance(x, str)",
+                       examples=examples, revision_reason=NO_PRECONDITION)
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(core_repo), "", [])
+    try:  # without explicit-only phases, generation would find nothing to run and raise Unsatisfiable
+        outcome = await run_contract(sandbox, base, contract, Harness(ADAPTER, STRATEGY), max_examples=5,
+                                     python=sys.executable, seeded=True)
+    finally:
+        await sandbox.close(base)
+    assert outcome.kind == kind, outcome.reason
+    assert outcome.stats["entered"] <= len(examples)
+
+
+async def test_a_documented_inputs_only_contract_still_runs_a_type_correct_control(core_repo):
+    # iniparser and vercanon: real findings stayed unresolved because no control input could pass.
+    from nightshift.contracts.runner import run_literal_cases
+    from nightshift.pipeline.contracts_stage import NO_PRECONDITION
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], precondition="isinstance(x, str)",
+                       examples=(repr("a\\b"),), revision_reason=NO_PRECONDITION)
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(core_repo), "", [])
+    try:
+        outcome = await run_literal_cases(sandbox, base, contract, Harness(ADAPTER, STRATEGY), ["'ok'"],
+                                          python=sys.executable)
+    finally:
+        await sandbox.close(base)
+    assert outcome.kind == "passed", outcome.reason
+
+
+def test_a_precondition_that_rejects_every_documented_input_is_refused(tmp_path):
+    # vercanon: `'.' not in x` rejected 1.0 and every other documented version, yet passed on the probe 'a'.
+    bundle = versions_bundle(tmp_path)
+    with pytest.raises(ValueError, match=r"rejects every input the documentation itself uses \('9.9', '1.0', 'v2.3', '1.2rc1'\)"):
+        parse_contracts(versions_contract("isinstance(x, str) and '.' not in x"), bundle, "verlib", 1)
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+async def test_seeds_run_before_generated_inputs_only_in_discovery(core_repo, seeded):
+    from nightshift.contracts.render import render_test
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], examples=("'ok'", repr("a\\b")))
+    harness = Harness(ADAPTER, "def inputs():\n    return st.just('ok')\n")  # never generates a backslash
+    assert ("@_example('a\\\\b')" in render_test(contract, harness, seeded=seeded)) is seeded
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(core_repo), "", [])
+    try:
+        outcome = await run_contract(sandbox, base, contract, harness, max_examples=5, python=sys.executable,
+                                     seeded=seeded)
+    finally:
+        await sandbox.close(base)
+    assert outcome.kind == ("violation" if seeded else "passed"), outcome.reason
+    if seeded:
+        assert outcome.stats["last_failure"]["input"] == repr("a\\b")
+
+
+@pytest.mark.parametrize("documented", [True, False])
+async def test_a_documented_input_passes_the_domain_filter_even_in_a_replay(core_repo, documented):
+    # The investigator replays a seed failure unseeded; a precondition that rejects the seed must not hide it.
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0],
+                       precondition="isinstance(x, str) and chr(92) not in x".replace("chr(92)", repr("\\")),
+                       examples=(repr("a\\b"),) if documented else ())
+    sandbox = UnsafeLocalSandbox()
+    base = await sandbox.prepare(str(core_repo), "", [])
+    try:
+        outcome = await run_contract(sandbox, base, contract, Harness(ADAPTER, "def inputs():\n    return st.just('a\\\\b')\n"),
+                                     max_examples=5, python=sys.executable)
+    finally:
+        await sandbox.close(base)
+    assert (outcome.kind == "violation") is documented, outcome.reason
+
+
+async def test_review_rejecting_a_documented_input_drops_it_from_the_seeds(core_repo):
+    from nightshift.pipeline.contracts_stage import refine_domain
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0],
+                       precondition="isinstance(x, str) and len(x) < 3", examples=("'ok'", repr("long one")))
+    # The precondition already rejects it, so nothing is asked of a model (there is no client).
+    revised, trace = await refine_domain(None, contract, bundle, repr("long one"), control_input=None, namespace="t")
+    assert trace == [] and revised.examples == ("'ok'",) and revised.version == 2
+    assert revised.precondition == contract.precondition and revised.supersedes == contract.hash
+
+
+def test_a_seed_that_is_not_a_literal_is_refused(core_repo):
+    from nightshift.contracts.render import HarnessRejected, render_test
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], examples=("__import__('os')",))
+    with pytest.raises(HarnessRejected, match="is not a Python literal"):
+        render_test(contract, Harness(ADAPTER, STRATEGY), seeded=True)
+
+
 def test_precondition_may_state_a_grammar_with_re_fullmatch(core_repo):
     from nightshift.pipeline.contracts_stage import validate_predicate
 
@@ -1251,6 +1537,26 @@ def test_a_numbered_list_flattened_onto_one_line_is_still_the_document_text():
     assert locate_quote(document, "A string is supported when it is: an optional w prefix") is None
 
 
+def test_an_arrow_typed_in_ascii_still_quotes_the_document():
+    from nightshift.pipeline.contracts_stage import locate_quote
+
+    document = "Canonical form: `alpha`→`a`,\n`beta`→`b`.\nSee also: alpha -> beta."
+    assert locate_quote(document, "Canonical form: `alpha`--> `a`, `beta`--> `b`.") == "Canonical form: `alpha`→`a`,\n`beta`→`b`."
+    assert locate_quote(document, "See also: alpha → beta.") == "See also: alpha -> beta."
+    assert locate_quote(document, "Canonical form: `alpha`--> `b`") is None
+
+
+def test_a_rejecting_precondition_names_the_clause_that_rejects():
+    # vercanon: `x.strip() == re.fullmatch(...) is not None` chains to x.strip() == <match>, always False.
+    from nightshift.pipeline.contracts_stage import failing_clause
+
+    chained = "isinstance(x, str) and x.strip() == re.fullmatch('[0-9.]+', x.strip()) is not None"
+    assert failing_clause(chained, ["'1.0'"]) == (
+        "; for '1.0', the clause \"x.strip() == re.fullmatch('[0-9.]+', x.strip()) is not None\" is False")
+    assert failing_clause("isinstance(x, str) and x[5] == 'a'", ["'1.0'"]).endswith("\"x[5] == 'a'\" raises IndexError: string index out of range")
+    assert failing_clause("isinstance(x, str)", ["'1.0'"]) == failing_clause(chained, []) == ""
+
+
 def test_a_precondition_that_raises_names_the_error(core_repo):
     # Seen live on iniparser, three times: `for k in x[s].keys()` outside the generator that binds s.
     bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
@@ -1301,6 +1607,56 @@ async def test_control_input_the_precondition_rejects_is_sent_back_to_lightning(
         await client.aclose()
     assert approved is None
     assert "control_input \"['ok']\" is not accepted by the precondition 'isinstance(x, str)'" in feedback
+
+
+@respx.mock
+@pytest.mark.parametrize("control, approved", [("'ok'", True), ("'other'", False)])
+async def test_a_documented_input_is_an_accepted_control_whatever_the_precondition(core_repo, tmp_path, control, approved):
+    # A contract with no usable precondition (False) can only be controlled by a documented input.
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import NO_PRECONDITION, generate_harness
+
+    def respond(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        payload = ({"adapter_source": ADAPTER, "strategy_source": STRATEGY, "control_input": control}
+                   if system == HARNESS_SYSTEM else
+                   {"calls_declared_apis": True, "strategy_type_matches": True, "strategy_generates": True, "reason": "ok"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    bundle, index = build_documentation(core_repo, "reviewlib", "a" * 40)
+    contract = replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], precondition="False",
+                       examples=("'ok'", repr("a\\b")), revision_reason=NO_PRECONDITION)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        result, _, feedback = await generate_harness(client, contract, index, namespace="t")
+    finally:
+        await client.aclose()
+    assert (result is not None) is approved, feedback
+    if not approved:
+        assert "or one of the documented inputs 'ok', 'a\\\\b'" in feedback
+
+
+def test_a_precondition_over_the_wrong_type_is_refused(tmp_path):
+    # iniparser: a precondition over INI text (isinstance(x, str) ...) for dumps_ini, which takes a dict, so
+    # the investigator could run no passing control and a real finding stayed unresolved.
+    repo = tmp_path / "envlib-repo"
+    (repo / "envlib").mkdir(parents=True)
+    (repo / "envlib/__init__.py").write_text('def dump(m: dict) -> str:\n    """Dump."""\n    return ""\n\n'
+                                            'def parse(text: str) -> dict:\n    """Parse."""\n    return {}\n')
+    sentence = "For any mapping m, parse(dump(m)) == m."
+    (repo / "README.md").write_text(f"# envlib\n\n{sentence}\n")
+    bundle, _ = build_documentation(repo, "envlib", "a" * 40)
+    record = {"contract_id": "envlib.roundtrip", "family": "roundtrip", "apis": ["envlib.dump", "envlib.parse"],
+              "claim": sentence, "evidence": [{"source": "README.md", "excerpt": sentence}],
+              "precondition": "isinstance(x, str) and len(x) > 0", "example_input": "'A=1'"}
+    with pytest.raises(ValueError, match=r"accepts no dict, but x is the input to envlib.dump, which takes a dict; for "
+                                         r"\{'a': 'b'\}, the clause 'isinstance\(x, str\)' is False"):
+        parse_contracts({"contracts": [record]}, bundle, "envlib", 1)
+    [kept] = parse_contracts({"contracts": [{**record, "precondition": "isinstance(x, dict)"}]}, bundle, "envlib", 1)
+    assert kept.examples == ()  # the str example of a dict API is not a seed
 
 
 def test_direction_is_checked_against_the_whole_cited_document(core_repo):

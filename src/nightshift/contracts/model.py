@@ -13,6 +13,9 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 Family = Literal["roundtrip", "equivalent"]
+# The revision reason of a contract whose precondition the model never wrote usably: its precondition
+# checks only the input's type, and discovery runs only the documentation's own inputs.
+DOCUMENTED_INPUTS_ONLY = "no usable precondition after repair: only the documentation's own inputs are tested"
 Status = Literal["explicit", "inferred", "ambiguous"]
 Equivalence = Literal["exact", "type_and_value"]
 
@@ -51,6 +54,8 @@ class Contract:
     version: int = 1
     supersedes: str | None = None  # hash of the previous version
     revision_reason: str | None = None
+    # Inputs the documentation itself uses (Python literals), tried before generated ones.
+    examples: tuple[str, ...] = ()
     notes: dict = field(default_factory=dict, compare=False, hash=False)
 
     def semantic_fields(self) -> dict:

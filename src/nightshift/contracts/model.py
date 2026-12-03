@@ -51,6 +51,8 @@ class Contract:
     version: int = 1
     supersedes: str | None = None  # hash of the previous version
     revision_reason: str | None = None
+    # Inputs the documentation itself uses (Python literals), tried before generated ones.
+    examples: tuple[str, ...] = ()
     notes: dict = field(default_factory=dict, compare=False, hash=False)
 
     def semantic_fields(self) -> dict:

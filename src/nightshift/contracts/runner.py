@@ -27,9 +27,10 @@ async def run_contract(
     max_examples: int = 200,
     timeout_s: float = 120.0,
     python: str = "python",
+    seeded: bool = False,
 ) -> CampaignOutcome:
     """Render (which audits), run in a fresh fork, classify. Raises HarnessRejected before running."""
-    code = render_test(contract, harness, max_examples=max_examples)
+    code = render_test(contract, harness, max_examples=max_examples, seeded=seeded)
     env = await sandbox.fork(base_env)
     try:
         await sandbox.put_file(env, TEST_PATH, code)

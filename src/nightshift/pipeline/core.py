@@ -162,12 +162,12 @@ async def run_core(config, client, sandbox, *, tavily=None):
                     _write(artifact, {"adapter_source": approved.harness.adapter_source,
                                       "strategy_source": approved.harness.strategy_source,
                                       "control_input": approved.control_input, "approval": approved.approval})
-                    code = render_test(contract, approved.harness, max_examples=config.max_examples)
+                    code = render_test(contract, approved.harness, max_examples=config.max_examples, seeded=True)
                     row.update(approval=approved.approval, wrapper_hash=sha256_text(code), kind="executing")
                     checkpoint()
                     outcome = await run_contract(sandbox, env, contract, approved.harness,
                                                    max_examples=config.max_examples, python=config.python,
-                                                   timeout_s=config.campaign_timeout_s)
+                                                   timeout_s=config.campaign_timeout_s, seeded=True)
                     if contract.hash != frozen:
                         raise RuntimeError("campaign modified a frozen contract")
                     report.stats.campaigns += 1

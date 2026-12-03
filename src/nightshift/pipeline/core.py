@@ -25,6 +25,11 @@ from nightshift.report import ContractRef, EvidenceRef, Finding, Library, Report
 from nightshift.tavily import CreditLedger, TavilyClient
 
 
+# toycodec: the first attempt wrote an unmatched bracket, and the second variant then shrank to another
+# out-of-domain value ('\x85' after '\r'), so one attempt per contract left its in-domain bug unreached.
+MAX_DOMAIN_REFINEMENTS = 2
+
+
 def _write(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -139,8 +144,9 @@ async def run_core(config, client, sandbox, *, tavily=None):
                 errors.append({"contract_id": contract.contract_id, "stage": "contract", "error": "ambiguous contract refused"})
                 checkpoint()
                 continue
-            # A contract's domain is narrowed at most once per run; that may add one variant (below).
-            variants, variant, refined = config.variants_per_target, 0, False
+            # A contract's domain is narrowed at most MAX_DOMAIN_REFINEMENTS times per run; each success on
+            # the last variant adds one variant (below).
+            variants, variant, refinements, outside_domain = config.variants_per_target, 0, 0, set()
             while variant < variants:
                 feedback = ""
                 for attempt in range(2):
@@ -175,59 +181,65 @@ async def run_core(config, client, sandbox, *, tavily=None):
                     checkpoint()
                     if outcome.is_candidate:
                         signature = failure_fingerprint(outcome)
+                        failure = outcome.stats["last_failure"]
                         if signature in fingerprints:
                             row["duplicate_of"] = fingerprints[signature]
+                            # Shrinking often converges on the same out-of-domain input in the next variant:
+                            # a narrowing that failed the first time gets its second attempt here.
+                            narrow = signature in outside_domain
+                        else:
+                            identifier = f"f{len(report.findings) + 1}"
+                            fingerprints[signature] = identifier
+                            finding = Finding(identifier, contract.claim, "raw_anomaly",
+                                ContractRef(contract.contract_id, contract.version, contract.hash, contract.family,
+                                            contract.claim, contract.status,
+                                            [EvidenceRef(e.source, e.excerpt, e.retrieved, getattr(e, "content_hash", "")) for e in contract.evidence]),
+                                repro=code, actual=failure.get("actual", failure.get("error", outcome.reason)),
+                                expected=failure.get("expected", contract.claim))
+                            finding.route_trace.extend([*extraction_trace, *strategy_trace])
+                            report.findings.append(finding)
                             checkpoint()
-                            break
-                        failure = outcome.stats["last_failure"]
-                        identifier = f"f{len(report.findings) + 1}"
-                        fingerprints[signature] = identifier
-                        finding = Finding(identifier, contract.claim, "raw_anomaly",
-                            ContractRef(contract.contract_id, contract.version, contract.hash, contract.family,
-                                        contract.claim, contract.status,
-                                        [EvidenceRef(e.source, e.excerpt, e.retrieved, getattr(e, "content_hash", "")) for e in contract.evidence]),
-                            repro=code, actual=failure.get("actual", failure.get("error", outcome.reason)),
-                            expected=failure.get("expected", contract.claim))
-                        finding.route_trace.extend([*extraction_trace, *strategy_trace])
-                        report.findings.append(finding)
-                        checkpoint()
-                        try:
-                            value = literal_value(failure["input"])
-                            fixed = Harness(approved.harness.adapter_source,
-                                            "import copy\ndef inputs():\n    return st.just(" + repr(value) + ").map(copy.deepcopy)\n")
-                            finding.repro = render_test(contract, fixed, max_examples=1) + "\nif __name__ == '__main__':\n    test_contract()\n"
-                        except ValueError:
-                            pass  # Investigator retains this as unresolved; no unsafe eval fallback.
-                        finding_dir = directory / "findings" / identifier
-                        finding_dir.mkdir(parents=True)
-                        (finding_dir / "repro.py").write_text(finding.repro)
-                        (finding_dir / "discovery.py").write_text(code)
-                        tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
-                                                python=config.python, tavily=tavily, online_lookup=config.online_lookup,
-                                                airgapped=config.airgapped, repo_url=config.repo_url,
-                                                documents=bundle.documents)
-                        investigations[identifier] = tools
-                        tools.on_update = checkpoint
-                        investigation = await investigate_candidate(client, tools, outcome, namespace=namespace)
-                        traces.extend(investigation.trace)
-                        finding.route_trace.extend(investigation.trace)
-                        checkpoint()
-                        if (investigation.status == "ai_reviewed" and config.ultra_review
-                            and ultra_survivors < config.ultra_max_survivors):
-                            from nightshift.pipeline.confirm import review_core_survivor
-                            ultra_survivors += 1
-                            trace_count = len(finding.route_trace)
-                            ultra_spend += await review_core_survivor(client, sandbox, env, finding, contract, approved, index,
-                                config, namespace=namespace, allowance_usd=max(0, config.ultra_budget_usd - ultra_spend))
-                            tools.result.checks = list(finding.checks)
-                            traces.extend(finding.route_trace[trace_count:])
-                        checkpoint()
-                        if investigation.status == "rejected" and investigation.outside_domain and not refined:
-                            # Narrow the domain so the next variant does not shrink to this input again.
-                            refined = True
+                            try:
+                                value = literal_value(failure["input"])
+                                fixed = Harness(approved.harness.adapter_source,
+                                                "import copy\ndef inputs():\n    return st.just(" + repr(value) + ").map(copy.deepcopy)\n")
+                                finding.repro = render_test(contract, fixed, max_examples=1) + "\nif __name__ == '__main__':\n    test_contract()\n"
+                            except ValueError:
+                                pass  # Investigator retains this as unresolved; no unsafe eval fallback.
+                            finding_dir = directory / "findings" / identifier
+                            finding_dir.mkdir(parents=True)
+                            (finding_dir / "repro.py").write_text(finding.repro)
+                            (finding_dir / "discovery.py").write_text(code)
+                            tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
+                                                    python=config.python, tavily=tavily, online_lookup=config.online_lookup,
+                                                    airgapped=config.airgapped, repo_url=config.repo_url,
+                                                    documents=bundle.documents)
+                            investigations[identifier] = tools
+                            tools.on_update = checkpoint
+                            investigation = await investigate_candidate(client, tools, outcome, namespace=namespace)
+                            traces.extend(investigation.trace)
+                            finding.route_trace.extend(investigation.trace)
+                            checkpoint()
+                            if (investigation.status == "ai_reviewed" and config.ultra_review
+                                and ultra_survivors < config.ultra_max_survivors):
+                                from nightshift.pipeline.confirm import review_core_survivor
+                                ultra_survivors += 1
+                                trace_count = len(finding.route_trace)
+                                ultra_spend += await review_core_survivor(client, sandbox, env, finding, contract, approved, index,
+                                    config, namespace=namespace, allowance_usd=max(0, config.ultra_budget_usd - ultra_spend))
+                                tools.result.checks = list(finding.checks)
+                                traces.extend(finding.route_trace[trace_count:])
+                            checkpoint()
+                            narrow = investigation.status == "rejected" and investigation.outside_domain
+                            if narrow:
+                                outside_domain.add(signature)
+                        if narrow and refinements < MAX_DOMAIN_REFINEMENTS:
+                            # Narrow the domain so the next variant does not shrink to this input again. A
+                            # second attempt on the same input draws a fresh sample, not the cached reply.
+                            refinements += 1
                             revised, domain_trace = await refine_domain(
                                 client, contract, bundle, failure["input"], control_input=approved.control_input,
-                                namespace=namespace)
+                                namespace=namespace, variant=2 * (refinements - 1))
                             traces.extend(domain_trace)
                             if revised is None:
                                 row["domain_refinement"] = {"refined": False, "reason": next(

@@ -13,6 +13,9 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 Family = Literal["roundtrip", "equivalent"]
+# The revision reason of a contract whose precondition the model never wrote usably: its precondition
+# checks only the input's type, and discovery runs only the documentation's own inputs.
+DOCUMENTED_INPUTS_ONLY = "no usable precondition after repair: only the documentation's own inputs are tested"
 Status = Literal["explicit", "inferred", "ambiguous"]
 Equivalence = Literal["exact", "type_and_value"]
 

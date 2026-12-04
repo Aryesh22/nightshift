@@ -27,21 +27,31 @@ or directly from NVIDIA's hosted API at [build.nvidia.com](https://build.nvidia.
               │
               ▼
  1. Contracts      Nemotron Lightning writes round-trip / equivalence contracts that must
-                   quote the docs exactly; each is hashed and frozen.
+                   quote the docs exactly, with the documented input domain as data:
+                   restrictions from a fixed vocabulary (no line breaks, identifier,
+                   excluded characters, a grammar as one regex, ...) on each part of the
+                   input. Each contract is hashed and frozen.
               │
               ▼
- 2. Search         Lightning writes an adapter and a Hypothesis strategy; an AST audit
-                   rejects asserts, assume(), broad excepts, sys.exit. The controller owns
-                   the assertion and counts whether inputs really reached the API.
+ 2. Search         The controller compiles the domain into both the precondition and the
+                   Hypothesis strategy, so inputs are generated inside the documented domain
+                   and shrinking cannot leave it. The adapter calls the APIs directly. (An
+                   API that needs more than one argument gets a model-written harness, which
+                   an AST audit and a reviewer check.) The controller owns the assertion and
+                   counts whether inputs really reached the API.
               │  (a contract fails)
               ▼
  3. Replay         The failing input must reproduce in 3 fresh sandboxed processes.
               │
               ▼
- 4. Refute         Nemotron Super gets 4 bounded tools (control input, doc/source
-                   inspection, neighbouring inputs, known-issue search) and decides
-                   needs review / ruled out / unresolved. Accepting requires a passing
-                   control, matching replays and a documentation check.
+ 4. Refute         The controller runs in-domain control inputs and loads the documentation
+                   and source of both APIs. Nemotron Super weighs that evidence, may use 4
+                   bounded tools (control input, doc/source inspection, neighbouring inputs,
+                   known-issue search), and decides needs review / ruled out / unresolved.
+                   Accepting requires a passing control, matching replays and a
+                   documentation check. When review rules an input outside the documented
+                   domain, the model adds the missed restriction (one rule, quoted from the
+                   docs) and the next search runs in the narrowed domain.
               │
               ▼
  runs/<run_id>/report.json  →  nightshift serve
@@ -140,7 +150,15 @@ uv run python scripts/run_evaluation.py --fixtures --sandbox docker
 ```
 
 Each task runs once with Baseline and once with Core under the same per-task budget, with
-external retrieval disabled. A reported finding counts as a true positive only if its repro
+external retrieval disabled. One run cannot tell a change from noise (Core's recall has ranged
+from 40% to 80% between runs of unchanged code), so compare changes with repeated runs:
+
+```bash
+uv run python scripts/run_evaluation.py --fixtures --sandbox docker --repeats 3
+```
+
+Each repeat gets its own directory and model cache, and `summary.md` reports every known
+defect as k/3 (a defect is reliably found when more than half of the runs find it). A reported finding counts as a true positive only if its repro
 fails on the shipped code and passes once a known defect is fixed; any finding on the clean
 control is a false positive. Results go to `runs/evaluation/<timestamp>/evaluation.md`
 with denominators for every rate. `tests/test_benchmark_tasks.py` checks the answer key

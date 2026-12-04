@@ -193,6 +193,7 @@ class SystemMetrics:
     negatives_retained: int = 0
     runs: int = 0
     stopped_runs: int = 0
+    exposed_defects: list[str] = field(default_factory=list)  # "task:defect" names, for k-of-n summaries
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -392,6 +393,7 @@ def compute_metrics(mode: str, reports: Sequence[dict], tasks: Sequence[EvalTask
         known_defects_exposed=len(exposed),
         negatives_total=len(negatives_total),
         negatives_retained=len(retained),
+        exposed_defects=sorted(exposed),
     )
 
 
@@ -446,3 +448,54 @@ async def run_paired_evaluation(
         core=compute_metrics("core", reports["core"], ready),
         task_reports=task_reports,
     )
+
+
+def summarize_repeats(results: Sequence[EvaluationResult], tasks: Sequence[EvalTask]) -> dict:
+    """k-of-n per known defect over repeated paired evaluations of the same tasks.
+
+    One run cannot tell a change from noise: on unchanged code Core's recall on the bundled benchmark ranged
+    from 40% to 80% between runs. PBT-Bench repeats every problem three times and counts a bug as reliably
+    found when at least two of the three runs find it; "reliable" here is the same majority rule."""
+    if not results:
+        raise ValueError("no evaluation results to summarize")
+    runs = len(results)
+    first = results[0]
+    # From the manifest, so a defect no run finds is listed as 0/n rather than left out.
+    defects = sorted(f"{task.task_id}:{d}" for task in tasks for d in task.known_defects)
+    systems = {}
+    for mode in ("baseline", "core"):
+        metrics = [getattr(r, mode) for r in results]
+        hits = {d: sum(d in m.exposed_defects for m in metrics) for d in defects}
+        systems[mode] = {
+            "per_defect": hits,
+            "reliably_found": [d for d, k in hits.items() if k * 2 > runs],
+            "recall_per_run": [m.known_defect_recall for m in metrics],
+            "mean_recall": round(sum(m.known_defect_recall for m in metrics) / runs, 4),
+            "false_alarms_per_run": [m.false_alarms for m in metrics],
+            "negatives_retained_per_run": [m.negatives_retained for m in metrics],
+            "stopped_runs": sum(m.stopped_runs for m in metrics),
+            "total_spend_usd": round(sum(m.total_spend_usd for m in metrics), 4),
+        }
+    return {"manifest_name": first.manifest_name, "task_ids": first.task_ids, "runs": runs, "defects": defects,
+            "systems": systems}
+
+
+def repeats_markdown(summary: dict) -> str:
+    runs, baseline, core = summary["runs"], summary["systems"]["baseline"], summary["systems"]["core"]
+    lines = [f"# Repeated paired evaluation: {summary['manifest_name']}", "",
+             f"{runs} independent runs of every task (separate model caches). A defect is reliably found when more "
+             "than half of the runs find it.", "",
+             "| Known defect | Baseline | Nightshift Core |", "|---|---|---|"]
+    lines += [f"| {d} | {baseline['per_defect'][d]}/{runs} | {core['per_defect'][d]}/{runs} |" for d in summary["defects"]]
+    pct = lambda values: ", ".join(f"{v:.0%}" for v in values)
+    lines += ["", "| Summary | Baseline | Nightshift Core |", "|---|---|---|",
+              f"| Reliably found | {len(baseline['reliably_found'])}/{len(summary['defects'])} | "
+              f"{len(core['reliably_found'])}/{len(summary['defects'])} |",
+              f"| Recall per run | {pct(baseline['recall_per_run'])} | {pct(core['recall_per_run'])} |",
+              f"| Mean recall | {baseline['mean_recall']:.0%} | {core['mean_recall']:.0%} |",
+              f"| False alarms per run | {baseline['false_alarms_per_run']} | {core['false_alarms_per_run']} |",
+              f"| Negative controls retained per run | {baseline['negatives_retained_per_run']} | "
+              f"{core['negatives_retained_per_run']} |",
+              f"| Runs stopped early | {baseline['stopped_runs']} | {core['stopped_runs']} |",
+              f"| Total spend (USD) | ${baseline['total_spend_usd']:.4f} | ${core['total_spend_usd']:.4f} |", ""]
+    return "\n".join(lines)

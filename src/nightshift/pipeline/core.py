@@ -16,7 +16,8 @@ from nightshift.contracts.render import render_test
 from nightshift.contracts.runner import run_contract
 from nightshift.llm import BudgetExceeded
 from nightshift.pipeline.contracts_stage import (
-    build_documentation, extract_contracts, generate_harness, literal_value, refine_domain, retrieve_documentation,
+    build_documentation, compiled_harness, control_candidates, extract_contracts, generate_harness, literal_value,
+    refine_domain, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import failure_fingerprint, outcome_dict
 from nightshift.pipeline.read import clone, source_revision
@@ -155,8 +156,14 @@ async def run_core(config, client, sandbox, *, tavily=None):
                            "variant": variant, "attempt": attempt, "kind": "generating", "stats": None}
                     campaigns.append(row)
                     checkpoint()
-                    approved, strategy_trace, feedback = await generate_harness(client, contract, index,
-                        namespace=namespace, variant=variant * 2 + attempt, feedback=feedback)
+                    # A contract with a domain gets the controller-written harness; its repair attempt, and any
+                    # contract without one, a model-written harness.
+                    approved = compiled_harness(contract, bundle.signatures) if attempt == 0 else None
+                    if approved is not None:
+                        strategy_trace, feedback = [], ""
+                    else:
+                        approved, strategy_trace, feedback = await generate_harness(client, contract, index,
+                            namespace=namespace, variant=variant * 2 + attempt, feedback=feedback)
                     traces.extend(strategy_trace)
                     if approved is None:
                         row.update(kind="harness_rejected", reason=feedback)
@@ -210,10 +217,12 @@ async def run_core(config, client, sandbox, *, tavily=None):
                             finding_dir.mkdir(parents=True)
                             (finding_dir / "repro.py").write_text(finding.repro)
                             (finding_dir / "discovery.py").write_text(code)
+                            controls = list(dict.fromkeys([*control_candidates(contract, exclude=(failure["input"],)),
+                                                           approved.control_input]))[:3]
                             tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
                                                     python=config.python, tavily=tavily, online_lookup=config.online_lookup,
                                                     airgapped=config.airgapped, repo_url=config.repo_url,
-                                                    documents=bundle.documents)
+                                                    documents=bundle.documents, controls=controls)
                             investigations[identifier] = tools
                             tools.on_update = checkpoint
                             investigation = await investigate_candidate(client, tools, outcome, namespace=namespace)

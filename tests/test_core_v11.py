@@ -18,7 +18,7 @@ from nightshift.contracts.runner import run_contract
 from nightshift.llm import Budget, BudgetExceeded, NemotronClient, ResponseCache
 from nightshift.llm.client import LLMResult
 from nightshift.pipeline.contracts_stage import (
-    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, DOMAIN_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
+    ADAPTER_REVIEW_SYSTEM, CONTRACT_SYSTEM, DOMAIN_RULE_SYSTEM, DOMAIN_SYSTEM, HARNESS_SYSTEM, ApprovedHarness,
     build_documentation, literal_value, parse_contracts, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import (
@@ -69,8 +69,11 @@ def contract_payload(source="README.md"):
 class ScriptedCore:
     def __init__(self, *, decision="accept", broken_first=False, always_broken=False, no_tools=False,
                  ultra_unavailable=False, decorated_keys=False, review_rejects=False, at_cap=None,
-                 outside_domain=False, domain_null_first=False, varied_strategies=False):
+                 outside_domain=False, domain_null_first=False, varied_strategies=False, control=repr("ok"),
+                 domain=None):
         self.calls, self.contexts = [], []
+        self.domain = domain  # propose a structured domain instead of a precondition
+        self.control = control  # the harness's control and the contract's example input
         self.decision, self.broken_first, self.always_broken = decision, broken_first, always_broken
         self.no_tools, self.ultra_unavailable = no_tools, ultra_unavailable
         self.decorated_keys, self.review_rejects = decorated_keys, review_rejects
@@ -89,6 +92,13 @@ class ScriptedCore:
             context = json.loads(body["messages"][1]["content"].split("\nPropose", 1)[0])
             remote = [d["source"] for d in context["documents"] if d["source"].startswith("https://")]
             payload = contract_payload(remote[0] if remote else "README.md")
+            payload["contracts"][0]["example_input"] = self.control
+            if self.domain is not None:
+                del payload["contracts"][0]["precondition"]
+                payload["contracts"][0]["domain"] = self.domain
+        elif system == DOMAIN_RULE_SYSTEM:
+            self.domain_calls += 1
+            payload = {"part": "x", "rule": {"excludes": "\\"}, "evidence": [{"source": "README.md", "excerpt": PROMISE}]}
         elif system == DOMAIN_SYSTEM:
             self.domain_calls += 1
             payload = ({"rule": None} if self.domain_null_first and self.domain_calls == 1 else
@@ -99,7 +109,7 @@ class ScriptedCore:
             strategy = (STRATEGY.replace("chr(92)", "'a' + chr(92)")
                         if self.varied_strategies and self.strategy_calls > 1 else STRATEGY)
             payload = {"adapter_source": ADAPTER.replace("reviewlib.encode(x)", "missing_helper(x)") if bad else ADAPTER,
-                       "strategy_source": strategy, "control_input": repr("ok")}
+                       "strategy_source": strategy, "control_input": self.control}
         elif system == ADAPTER_REVIEW_SYSTEM:
             payload = ({"approved": False, "reason": "The strategy generates values outside the contract domain."}
                        if self.review_rejects else
@@ -476,8 +486,30 @@ async def test_unknown_investigator_tool_tells_the_model_the_expected_shape():
 
 
 @respx.mock
-async def test_investigator_cannot_accept_without_control_and_inspection(core_repo, tmp_path):
+async def test_controller_runs_the_control_and_inspection_before_the_verdict(core_repo, tmp_path):
+    # Every `unresolved` benchmark finding was a real bug whose investigator never ran a passing control; the
+    # controller now gathers that evidence itself, so a verdict that requests no tools can stand on it.
     script = ScriptedCore(no_tools=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    finding = payload["findings"][0]
+    assert finding["status"] == "ai_reviewed" and finding["control"] == repr("ok")
+    assert [c["tool"] for c in finding["checks"]] == ["fresh_process_replay", "run_control_input",
+                                                      "inspect_doc_and_source", "inspect_doc_and_source"]
+    assert finding["checks"][1]["effect"] == "supports"
+    first = next(m for m in script.contexts[-1] if m["role"] == "user")
+    assert json.loads(first["content"])["controller_checks"][0] == {
+        "check_id": 1, "tool": "run_control_input", "input": repr("ok"), "passed": True}
+
+
+@respx.mock
+async def test_investigator_cannot_accept_without_a_passing_control(core_repo, tmp_path):
+    # The only control is the failing input itself, so no control passes and acceptance stays unresolved.
+    script = ScriptedCore(no_tools=True, control=repr(chr(92)))
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
     client = model_client(tmp_path)
     try:
@@ -1183,9 +1215,12 @@ async def test_inspection_returns_the_documentation_around_the_evidence(core_rep
         payload = await run_nightshift(core_config(core_repo, tmp_path, airgapped=True), client, UnsafeLocalSandbox())
     finally:
         await client.aclose()
-    [inspected] = [c for c in payload["findings"][0]["checks"] if c["tool"] == "inspect_doc_and_source"]
-    documentation = json.loads(inspected["result"])["documentation"]
-    assert documentation == [{"source": "README.md", "text": "# reviewlib\n" + PROMISE + "\n"}]
+    # The controller inspects both APIs before the model's turn; the model's own request returns the same.
+    inspected = [c for c in payload["findings"][0]["checks"] if c["tool"] == "inspect_doc_and_source"]
+    assert len(inspected) == 3 and inspected[0]["question"].startswith("Controller:")
+    for check in inspected:
+        documentation = json.loads(check["result"])["documentation"]
+        assert documentation == [{"source": "README.md", "text": "# reviewlib\n" + PROMISE + "\n"}]
 
 
 @respx.mock
@@ -1741,3 +1776,179 @@ async def test_a_hinted_pair_without_a_contract_gets_one_repair_turn(core_repo, 
     assert [c.contract_id for c in contracts] == ["reviewlib.roundtrip", "reviewlib.same"]
     assert len(seen) == 2 and "These API pairs have no contract" in seen[1][-1]["content"]
     assert "These contracts were dropped" not in seen[1][-1]["content"]
+
+
+# --- the structured domain (2026-12-04): the model states restrictions, the controller writes the code ----------
+
+# Generates "o", "k" and backslashes, so the reviewlib defect (encode drops backslashes) is reached at once.
+OK_OR_BACKSLASH = {"type": "str", "rules": [{"pattern": r"[ok\\]{1,4}"}]}
+
+
+def domain_payload(domain, **changes):
+    [record] = contract_payload()["contracts"]
+    record = {key: value for key, value in record.items() if key != "precondition"}
+    return {"contracts": [{**record, "domain": domain, **changes}]}
+
+
+def test_a_domain_is_compiled_into_the_precondition(core_repo):
+    from nightshift.contracts import domain as domains
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [contract] = parse_contracts(domain_payload({"type": "string", "rules": ["no line breaks"]},
+                                                unmodeled=["values are short"]), bundle, "reviewlib", 1)
+    assert json.loads(contract.domain) == {"type": "str", "rules": ["no_line_breaks"]}
+    assert contract.precondition == domains.compile_precondition(domains.loads(contract.domain))
+    assert contract.examples == (repr("ok"),)
+    assert "unmodeled restriction: values are short" in contract.exclusions
+
+
+@pytest.mark.parametrize("domain, refusal", [
+    ({"type": "str"}, "the domain states only types: add each documented restriction as a rule"),
+    ({"type": "dict", "keys": "str", "values": {"type": "str", "rules": ["non_empty"]}},
+     "the domain describes x, the input to reviewlib.encode, which takes a str, but its type is 'dict'"),
+    ({"type": "str", "rules": ["sorted"]}, "domain: unknown str rule 'sorted'"),
+    ({"type": "str", "rules": [{"pattern": "[0-9]+"}, {"excludes": "0123456789"}]}, "accepts no input"),
+])
+def test_a_domain_that_cannot_state_the_documented_one_is_refused(core_repo, domain, refusal):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    rejected = []
+    with pytest.raises(ValueError, match="no valid contracts"):
+        parse_contracts(domain_payload(domain), bundle, "reviewlib", 1, rejected=rejected)
+    assert refusal in rejected[0], rejected
+
+
+@respx.mock
+async def test_a_contract_with_a_domain_runs_the_compiled_harness_without_a_harness_model(core_repo, tmp_path):
+    script = ScriptedCore(domain=OK_OR_BACKSLASH)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(replace(core_config(core_repo, tmp_path, airgapped=True), max_examples=60),
+                                       client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    [finding] = payload["findings"]
+    assert finding["status"] == "ai_reviewed"
+    assert "\\" in literal_value(payload["campaigns"][0]["stats"]["last_failure"]["input"])
+    systems = {messages[0]["content"] for messages in script.contexts}
+    assert HARNESS_SYSTEM not in systems and ADAPTER_REVIEW_SYSTEM not in systems
+    approval = payload["harness_approvals"][0]
+    assert approval["compiled"] is True and approval["contract_hash"] == finding["contract"]["hash"]
+    harness = json.loads(next((tmp_path / "runs" / payload["run_id"] / "harnesses").glob("*.json")).read_text())
+    assert "st.from_regex" in harness["strategy_source"] and "reviewlib.encode(x)" in harness["adapter_source"]
+
+
+@respx.mock
+async def test_an_input_outside_a_domain_adds_one_rule_and_recompiles_the_strategy(core_repo, tmp_path):
+    script = ScriptedCore(domain=OK_OR_BACKSLASH, decision="reject", outside_domain=True)
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(replace(core_config(core_repo, tmp_path, airgapped=True), max_examples=60),
+                                       client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    assert payload["stopped_reason"] is None, payload["errors"]
+    [revised] = payload["contracts"]
+    assert revised["version"] == 2
+    assert {"excludes": "\\"} in json.loads(revised["domain"])["rules"]
+    assert any(m[0]["content"] == DOMAIN_RULE_SYSTEM for m in script.contexts)
+    assert not any(m[0]["content"] == DOMAIN_SYSTEM for m in script.contexts)
+    # The narrowed contract's extra variant ran with a strategy compiled from the revised domain: no backslash.
+    harnesses = sorted((tmp_path / "runs" / payload["run_id"] / "harnesses").glob("*.json"))
+    assert len(harnesses) == 2
+    assert "exclude_characters='\\\\'" in json.loads(harnesses[-1].read_text())["strategy_source"]
+    assert all(c["kind"] == "passed" for c in payload["campaigns"][1:]), payload["campaigns"]
+
+
+@respx.mock
+async def test_a_structured_rule_must_exclude_the_input_and_keep_documented_inputs(core_repo, tmp_path):
+    from nightshift.config import build_models
+    from nightshift.pipeline.contracts_stage import refine_domain
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [contract] = parse_contracts(domain_payload({"type": "str", "rules": ["no_line_breaks"]}), bundle, "reviewlib", 1)
+    evidence = [{"source": "README.md", "excerpt": PROMISE}]
+    replies = [{"part": "x", "rule": "non_empty", "evidence": evidence},  # still admits 'a\\b'
+               {"part": "x", "rule": {"excludes": "\\o"}, "evidence": evidence},  # also excludes the documented 'ok'
+               {"part": "x", "rule": {"excludes": "\\"}, "evidence": evidence}]
+    seen = []
+
+    def respond(request):
+        seen.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(replies[len(seen) - 1])}}],
+                                         "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=respond)
+    client = NemotronClient(Settings("offline", 1, tmp_path / "c", tmp_path), cache=ResponseCache(":memory:"),
+                            models=build_models("free"), max_retries=0)
+    try:
+        first, trace = await refine_domain(client, contract, bundle, repr("a\\b"), control_input=repr("ok"), namespace="t")
+        second, _ = await refine_domain(client, contract, bundle, repr("a\\b"), control_input=repr("ok"),
+                                        namespace="t", variant=2)
+    finally:
+        await client.aclose()
+    assert "with that rule the domain still accepts 'a\\\\b'" in seen[1][-1]["content"]
+    assert first is None  # its repair excluded the documented input 'ok'
+    assert "that rule also excludes 'ok', an input the documentation supports" in trace[-1].escalation_reason
+    assert second.version == 2 and {"excludes": "\\"} in json.loads(second.domain)["rules"]
+    assert precondition_results_of(second, [repr("a\\b"), repr("ok")]) == [False, True]
+
+
+def precondition_results_of(contract, literals):
+    from nightshift.pipeline.contracts_stage import precondition_results
+    return precondition_results(contract.precondition, literals)
+
+
+async def test_investigator_tool_arguments_are_read_as_meant(core_repo):
+    # 127 of 415 investigator calls in the benchmark runs failed validation, mostly for these three spellings.
+    tools = await make_tools(core_repo)
+    try:
+        wide = await tools.execute("inspect_doc_and_source", {"symbol": "encode", "start_line": 1, "end_line": 200},
+                                   "Read the whole function")
+        assert json.loads(wide["result"])["symbol"] == "reviewlib.encode"
+        unquoted = await tools.execute("run_control_input", {"adapter_id": tools.contract.hash, "input_literal": "ok"},
+                                       "Does a plain word pass?")
+        assert json.loads(unquoted["result"])["kind"] == "passed" and tools.result.control == repr("ok")
+        call = await tools.execute("run_control_input", {"adapter_id": tools.contract.hash, "input_literal": "len('x')"},
+                                   "An expression is still not an input")
+        assert json.loads(call["result"])["error"] == "ValueError" and json.loads(call["result"])["submitted"] is False
+    finally:
+        await tools.sandbox.close(tools.base_env)
+
+
+def test_an_api_is_never_equivalent_to_itself_and_a_prose_pattern_is_named(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    rejected = []
+    selfsame = domain_payload({"type": "str", "rules": ["no_line_breaks"]}, family="equivalent",
+                              apis=["reviewlib.encode", "reviewlib.encode"])
+    with pytest.raises(ValueError, match="no valid contracts"):
+        parse_contracts(selfsame, bundle, "reviewlib", 1, rejected=rejected)
+    assert "reviewlib.encode always equals itself" in rejected[0]
+    # Two documented inputs that a pattern written as a description rejects: the refusal names the pattern.
+    (core_repo / "README.md").write_text("# reviewlib\n" + PROMISE + "\nExamples: `ok`, `k o`.\n")
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    rejected = []
+    with pytest.raises(ValueError, match="no valid contracts"):
+        parse_contracts(domain_payload({"type": "str", "rules": [{"pattern": "text without backslashes"}]}),
+                        bundle, "reviewlib", 1, rejected=rejected)
+    assert "the pattern 'text without backslashes' does not match the documented input 'ok'" in rejected[0]
+
+
+def test_a_contract_without_a_domain_is_asked_for_one_and_one_documented_input_binds_a_domain(core_repo):
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    [record] = domain_payload({"type": "str"})["contracts"]
+    del record["domain"]
+    rejected = []
+    with pytest.raises(ValueError, match="no valid contracts"):
+        parse_contracts({"contracts": [record]}, bundle, "reviewlib", 1, rejected=rejected)
+    assert 'the contract has no "domain"' in rejected[0] and "precondition" not in rejected[0]
+    # The README's one example; a domain that rejects it describes some other input.
+    (core_repo / "README.md").write_text("# reviewlib\n" + PROMISE + "\n```python\nencode('a b/c')\n```\n")
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    rejected = []
+    with pytest.raises(ValueError, match="no valid contracts"):
+        parse_contracts(domain_payload({"type": "str", "rules": [{"pattern": "%[0-9A-F]{2}"}]}, example_input="'%41'"),
+                        bundle, "reviewlib", 1, rejected=rejected)
+    assert "the domain rejects every input the documentation itself uses ('a b/c')" in rejected[0]

@@ -109,9 +109,13 @@ def _normalize_rule(raw) -> dict | str:
             # "any line-boundary character (anything str.splitlines() splits on)" has one reading.
             if re.search(r"line[- ]?(?:break|boundar|ending|separator)|newline|splitlines", value, re.IGNORECASE):
                 return "no_line_breaks"
-            # "lone surrogates" would exclude the letters l, o, n, e, s, u, r, g, a, t.
-            raise DomainError(f"excludes lists characters, but {value!r} reads as words; list only the characters that "
-                              "must not appear, and put a restriction that is not about characters in \"unmodeled\"")
+            # "lone surrogates" would exclude the letters l, o, n, e, s, u, r, g, a, t. Told only to list
+            # characters, the model squeezed "post-releases (.post1), dev releases (.dev1)" into ".post1devch!",
+            # which banned the '.' in every version (vercanon, 2026-12-04).
+            raise DomainError(f"excludes lists single characters that never appear, but {value!r} reads as words. Forms "
+                              "the documentation calls unsupported are already outside a \"pattern\" for the "
+                              "supported grammar, so drop this rule; never turn words into characters to exclude. A "
+                              "restriction no rule can express goes in \"unmodeled\"")
         value = "".join(dict.fromkeys(value))
     if name == "pattern":
         try:

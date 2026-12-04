@@ -715,8 +715,11 @@ def _parse_contract(value: dict, bundle: DocumentationBundle, package: str, seen
             # A NameError (a generator's variable used outside it) reads as "accepts no input" unless named.
             raised = next((r for r in results if isinstance(r, str)), None)
             if domain is not None:
+                # vercanon: {"excludes": ".post1devch!"} banned the '.' every version has; name the rule.
+                blamed = _pattern_misses(domain, documented) if documented else ""
                 raise DomainError(f"the domain {domains.dumps(domain)[:300]} accepts no input, not even {shown}one "
-                                  "generated from it: its rules contradict each other; keep only documented restrictions")
+                                  f"generated from it: its rules contradict each other{blamed}; keep only documented "
+                                  "restrictions")
             raise ValueError(f"precondition {predicate!r} accepts no input: it is not True for {shown}any simple "
                              "non-empty str, dict, list or number" + (f"; evaluating it raised {raised}" if raised else "")
                              + failing_clause(predicate, candidates[:1]) + "; fix the precondition")
@@ -1338,6 +1341,53 @@ def control_candidates(contract: Contract, *, exclude: tuple[str, ...] = (), lim
         value = literal_value(literal)
         return isinstance(value, (str, bytes, dict, list, tuple, set)) and len(value) == 0
     return ([c for c in accepted if not empty(c)] + [c for c in accepted if empty(c)])[:limit]
+
+
+def _plainer(value, level: int):
+    """A copy of value with the same shape and plainer strings: edges stripped (level 0), only letters and
+    digits (1), or one letter (2). Other scalars are kept."""
+    if isinstance(value, (str, bytes)):
+        empty, letter = value[:0], ("a" if isinstance(value, str) else b"a")
+        if level == 0:
+            return value.strip()
+        if level == 1:
+            kept = (value[:0].join(value[i:i + 1] for i in range(len(value)) if value[i:i + 1].isalnum()))
+            return kept or (letter if value else empty)
+        return letter if value else empty
+    if isinstance(value, dict):
+        return {_plainer(k, level): _plainer(v, level) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_plainer(v, level) for v in value)
+    return value
+
+
+def investigation_controls(contract: Contract, failing: str, harness_control: str = "", *,
+                           limit: int = 3) -> list[str]:
+    """Control inputs the controller runs for a finding before the investigator's verdict: documented and
+    generated inputs in the contract's domain, the harness's own control, then plainer copies of the failing
+    input that the precondition accepts. Never the failing input itself, compared by value: a contract tested
+    only on its documented inputs often has one example, the one that fails (iniparser, 2026-12-04), and a
+    failing "control" left a real finding unresolved."""
+    def value_key(literal: str):
+        try:
+            return ("value", repr(literal_value(literal)))
+        except ValueError:
+            return ("text", literal)
+    try:
+        failing_value = literal_value(failing)
+    except ValueError:
+        failing_value = None
+    derived = []
+    if failing_value is not None:
+        derived = [repr(_plainer(failing_value, level)) for level in range(3)]
+        results = precondition_results(contract.precondition, derived) if derived else []
+        derived = [d for d, ok in zip(derived, results) if ok is True]
+    seen, controls = {value_key(failing)}, []
+    for literal in [*control_candidates(contract, exclude=(failing,), limit=limit), harness_control, *derived]:
+        if literal and value_key(literal) not in seen:
+            seen.add(value_key(literal))
+            controls.append(literal)
+    return controls[:limit]
 
 
 def compiled_harness(contract: Contract, signatures: dict[str, str]) -> ApprovedHarness | None:

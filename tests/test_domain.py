@@ -142,6 +142,27 @@ def test_excludes_takes_characters_not_words():
     assert domains.parse_domain({"type": "str", "rules": [{"excludes": " \t=#"}]})["rules"] == [{"excludes": " \t=#"}]
 
 
+def test_words_for_unsupported_forms_point_to_the_grammar_pattern():
+    # vercanon: told only to "list characters", the model squeezed the unsupported forms into ".post1devch!".
+    with pytest.raises(DomainError, match=r'already outside a "pattern".*never turn words into characters'):
+        domains.parse_domain({"type": "str", "rules": [
+            {"excludes": "post-releases (.post1), dev releases (.dev1), epochs (1!2.0)"}]})
+
+
+def test_a_domain_that_accepts_no_input_names_the_rule_that_rejects_a_documented_one(tmp_path):
+    from tests.test_core_v11 import versions_bundle, versions_contract
+    from nightshift.pipeline.contracts_stage import parse_contracts
+
+    payload = versions_contract(None)
+    payload["contracts"][0].pop("precondition")
+    payload["contracts"][0]["domain"] = {"type": "str", "rules": [
+        {"excludes": ".post1devch!"}, {"pattern": r"v?[0-9]+(\.[0-9]+)+(rc|a|b)?[0-9]*", "ignore_case": True}]}
+    rejected = []
+    with pytest.raises(ValueError):
+        parse_contracts(payload, versions_bundle(tmp_path), "verlib", 1, rejected=rejected)
+    assert "the rule {'excludes': '.post1devch!'} on part x rejects" in rejected[0]
+
+
 def test_a_rejected_documented_input_is_explained_by_part_and_rule():
     domain = domains.parse_domain({"type": "dict", "keys": {"type": "str", "rules": ["non_empty"]},
                                    "values": {"type": "dict", "keys": {"type": "str"},

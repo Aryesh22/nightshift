@@ -16,7 +16,7 @@ from nightshift.contracts.render import render_test
 from nightshift.contracts.runner import run_contract
 from nightshift.llm import BudgetExceeded
 from nightshift.pipeline.contracts_stage import (
-    build_documentation, compiled_harness, control_candidates, extract_contracts, generate_harness, literal_value,
+    build_documentation, compiled_harness, extract_contracts, generate_harness, investigation_controls, literal_value,
     refine_domain, retrieve_documentation,
 )
 from nightshift.pipeline.investigator import failure_fingerprint, outcome_dict
@@ -217,8 +217,7 @@ async def run_core(config, client, sandbox, *, tavily=None):
                             finding_dir.mkdir(parents=True)
                             (finding_dir / "repro.py").write_text(finding.repro)
                             (finding_dir / "discovery.py").write_text(code)
-                            controls = list(dict.fromkeys([*control_candidates(contract, exclude=(failure["input"],)),
-                                                           approved.control_input]))[:3]
+                            controls = investigation_controls(contract, failure["input"], approved.control_input or "")
                             tools = RefutationTools(sandbox, env, contract, approved, index, identifier, failure["input"],
                                                     python=config.python, tavily=tavily, online_lookup=config.online_lookup,
                                                     airgapped=config.airgapped, repo_url=config.repo_url,

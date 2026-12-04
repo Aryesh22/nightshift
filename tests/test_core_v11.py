@@ -507,8 +507,11 @@ async def test_controller_runs_the_control_and_inspection_before_the_verdict(cor
 
 
 @respx.mock
-async def test_investigator_cannot_accept_without_a_passing_control(core_repo, tmp_path):
-    # The only control is the failing input itself, so no control passes and acceptance stays unresolved.
+async def test_investigator_cannot_accept_without_a_passing_control(core_repo, tmp_path, monkeypatch):
+    # No control the controller runs passes (here: only failing ones), so acceptance stays unresolved.
+    import nightshift.pipeline.core as core_module
+
+    monkeypatch.setattr(core_module, "investigation_controls", lambda contract, failing, control: [repr(chr(92))])
     script = ScriptedCore(no_tools=True, control=repr(chr(92)))
     respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
     client = model_client(tmp_path)
@@ -518,6 +521,21 @@ async def test_investigator_cannot_accept_without_a_passing_control(core_repo, t
         await client.aclose()
     assert payload["findings"][0]["status"] == "unresolved"
     assert "passing control" in payload["findings"][0]["uncertainty"]
+
+
+@respx.mock
+async def test_a_plainer_copy_of_the_failing_input_is_the_control_when_nothing_else_passes(core_repo, tmp_path):
+    # The harness's control is the failing input, as in iniparser run 2; the controller now runs a plainer
+    # copy of it instead, which passes, so the real finding is no longer left unresolved.
+    script = ScriptedCore(no_tools=True, control=repr(chr(92)))
+    respx.post(url__regex=r".*/chat/completions").mock(side_effect=script)
+    client = model_client(tmp_path)
+    try:
+        payload = await run_nightshift(core_config(core_repo, tmp_path), client, UnsafeLocalSandbox())
+    finally:
+        await client.aclose()
+    finding = payload["findings"][0]
+    assert finding["status"] == "ai_reviewed" and finding["control"] == repr("a")
 
 
 async def make_tools(repo):
@@ -1424,6 +1442,43 @@ async def test_a_documented_inputs_only_contract_still_runs_a_type_correct_contr
     finally:
         await sandbox.close(base)
     assert outcome.kind == "passed", outcome.reason
+
+
+def docs_only_contract(core_repo, precondition, *examples):
+    from nightshift.pipeline.contracts_stage import NO_PRECONDITION
+
+    bundle, _ = build_documentation(core_repo, "reviewlib", "a" * 40)
+    return replace(parse_contracts(contract_payload(), bundle, "reviewlib", 1)[0], precondition=precondition,
+                   examples=tuple(examples), domain="", revision_reason=NO_PRECONDITION)
+
+
+def test_the_failing_input_is_never_an_investigation_control(core_repo):
+    # iniparser, 2026-12-04 run 2: the only documented input was the one that failed, the harness's control
+    # was that same input, so the controller's only "control" failed and a real finding stayed unresolved.
+    from nightshift.pipeline.contracts_stage import investigation_controls
+
+    failing = "{'server': {'host': 'example.org', 'motd': '  welcome  '}}"
+    contract = docs_only_contract(core_repo, "isinstance(x, dict)", failing)
+    controls = investigation_controls(contract, failing, failing)
+    assert controls and all(literal_value(c) != literal_value(failing) for c in controls)
+    assert literal_value(controls[0]) == {"server": {"host": "example.org", "motd": "welcome"}}
+
+
+def test_the_failing_input_is_recognised_by_value_not_spelling(core_repo):
+    from nightshift.pipeline.contracts_stage import investigation_controls
+
+    contract = docs_only_contract(core_repo, "isinstance(x, str)", '"a b "', "'ok'")
+    controls = investigation_controls(contract, "'a b '", "'a b '")
+    assert all(literal_value(c) != "a b " for c in controls)
+    assert controls[0] == "'ok'"  # a documented input still comes first
+
+
+def test_plainer_copies_of_the_failing_input_must_satisfy_the_precondition(core_repo):
+    from nightshift.pipeline.contracts_stage import investigation_controls
+
+    contract = docs_only_contract(core_repo, "isinstance(x, str) and '.' in x", "'1.2.0-rc1'")
+    # stripping leaves the failing input; letters and digits only, or one letter, drop the '.' the domain needs
+    assert investigation_controls(contract, "'1.2.0-rc1'", "'1.2.0-rc1'") == []
 
 
 def test_a_precondition_that_rejects_every_documented_input_is_refused(tmp_path):

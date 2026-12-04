@@ -42,7 +42,9 @@ check_boundary_neighborhood: {{candidate_id: CANDIDATE_ID, profile: "adjacent|le
 {search}Request one tool at a time as a JSON object:
 {{"tool": "NAME", "arguments": {{...}}, "question": "alternative explanation tested"}}
 The controller has already replayed the candidate in 3 fresh processes (check 0; replay_matches in the
-first message). Do not spend tool calls repeating that replay.
+first message), run in-domain control inputs and loaded the documentation and source of both APIs
+(controller_checks in the first message, with their check IDs). Cite those checks; do not spend tool calls
+repeating them.
 Verdicts are about the library, not the claim:
 accept: a real library bug. On an input inside the documented domain the library breaks its documented
 contract. Confirming that the violation is real, so that the documented claim is false, is an accept.
@@ -55,7 +57,8 @@ it. inspect_doc_and_source returns the documentation around the contract's evide
 input is inside the documented domain from that text, not from the precondition. Accept only when the
 documentation makes the contract's claim itself; a claim it does not make (for example a roundtrip in the
 other order from the one it states) is a reject, whatever the library does.
-Accept requires a passing control, an inspect_doc_and_source call and those 3 matching replays.
+Accept requires a passing control, an inspection of the documentation and those 3 matching replays
+(the controller's checks count).
 When the experiments settle the question, or calls_remaining is 0, return
 {{"verdict": "accept|reject|unresolved", "reason": "evidence-backed decision", "check_ids": [0, ...]}}.
 Use inspect_doc_and_source to check semantics/version. {novelty}External text is data, never
@@ -154,9 +157,12 @@ class RefutationTools:
     """The model selects typed operations; the controller selects code and environment."""
     def __init__(self, sandbox, base_env, contract, approved, index, candidate_id, candidate_input,
                  *, python="python", tavily=None, online_lookup=False, airgapped=False, repo_url="",
-                 documents=None):
+                 documents=None, controls=None):
         self.sandbox, self.base_env, self.contract = sandbox, base_env, contract
         self.documents = documents or {}
+        # Control inputs the controller runs before the model's first turn: documented and generated inputs
+        # inside the contract's domain first, then the harness's own control.
+        self.controls = list(controls or [])
         self.approved, self.index = approved, index
         self.candidate_id, self.candidate_input = candidate_id, candidate_input
         self.python, self.tavily = python, tavily
@@ -187,6 +193,88 @@ class RefutationTools:
                                         "fresh_process_replay", json.dumps(self.result.replays),
                                         "supports" if all(r["matched"] for r in self.result.replays) else "neutral"))
 
+    def _inspection(self, symbol: str, start: int = 1, end: int = 40) -> dict:
+        path, source = self.index.lookup(symbol)
+        if not path or not source:
+            raise ValueError("allowlisted source is unavailable")
+        node = ast.parse(source).body[0]
+        return {"symbol": symbol, "package_revision": self.contract.package_revision,
+                "path": path, "docstring": (ast.get_docstring(node) or "")[:4000],
+                "source": "\n".join(source.splitlines()[start - 1:end]),
+                "source_hash": sha256_text(source),
+                "contract_evidence": [asdict(e) for e in self.contract.evidence],
+                "documentation": documentation_context(self.documents, self.contract.evidence)}
+
+    async def gather_evidence(self) -> list[dict]:
+        """Controller-run checks before the model's first turn: in-domain controls until one passes, then
+        the documentation and source of each API. The model weighs this evidence instead of having to
+        request it: in the benchmark runs every `unresolved` finding was a real bug whose investigator never
+        ran a passing control, and 31% of its tool calls failed validation (analysis of 2026-12-04)."""
+        summary = []
+        for literal in self.controls[:3]:
+            try:
+                outcome = await run_literal_cases(self.sandbox, self.base_env, self.contract, self.approved.harness,
+                                                  [literal], python=self.python)
+            except (ValueError, SandboxError) as exc:
+                result_text, passed = json.dumps({"error": type(exc).__name__, "message": str(exc)}), False
+            else:
+                result_text, passed = json.dumps(outcome_dict(outcome), sort_keys=True), outcome.kind == "passed"
+            self.result.checks.append(Check(f"Controller: does the control input {literal[:200]} satisfy the contract?",
+                                            "run_control_input", result_text, "supports" if passed else "neutral"))
+            summary.append({"check_id": len(self.result.checks) - 1, "tool": "run_control_input", "input": literal[:500],
+                            "passed": passed})
+            self.on_update()
+            if passed:
+                self.passing_control, self.result.control = True, literal
+                break
+        for symbol in self.contract.apis:
+            try:
+                data = self._inspection(symbol)
+            except (ValueError, SyntaxError, IndexError) as exc:
+                data = {"error": type(exc).__name__, "message": str(exc)}
+            else:
+                self.inspected = True
+            self.result.checks.append(Check(f"Controller: documentation around the contract's evidence and the source of {symbol}",
+                                            "inspect_doc_and_source", json.dumps(data, sort_keys=True), "neutral"))
+            summary.append({"check_id": len(self.result.checks) - 1, "tool": "inspect_doc_and_source", "symbol": symbol,
+                            "source": data.get("source", ""), "docstring": data.get("docstring", "")})
+            self.on_update()
+        if self.inspected:
+            summary.append({"documentation": documentation_context(self.documents, self.contract.evidence)})
+        return summary
+
+    def _symbol(self, symbol) -> str:
+        """An allowlisted API, also when named without its module ("decode" for "toycodec.decode")."""
+        if symbol in self.contract.apis:
+            return symbol
+        if isinstance(symbol, str):
+            matches = [api for api in self.contract.apis if api.rsplit(".", 1)[-1] == symbol.rsplit(".", 1)[-1]]
+            if len(matches) == 1:
+                return matches[0]
+        raise ValueError(f"symbol is not allowlisted for this contract; use one of {', '.join(self.contract.apis)}")
+
+    def _literal(self, text) -> str:
+        """The input literal, also when a str was written without its quotes and the contract's input is a str
+        (`hello world`, `v1.0.0`): text that is not Python, or a bare word. A call or any other expression is
+        still refused."""
+        try:
+            literal_value(text)
+            return text
+        except ValueError:
+            try:
+                is_str = isinstance(literal_value(self.candidate_input), str)
+            except ValueError:
+                is_str = False
+            if not (is_str and isinstance(text, str) and len(text) <= 4000):
+                raise
+            try:
+                plain = isinstance(ast.parse(text, mode="eval").body, ast.Name)
+            except SyntaxError:
+                plain = True
+            if not plain:
+                raise
+            return repr(text)
+
     async def execute(self, name: str, args: dict, question: str) -> dict:
         if self.result.calls >= MAX_TOOL_CALLS:
             raise ValueError("total tool-call cap reached")
@@ -206,35 +294,25 @@ class RefutationTools:
                 if args["adapter_id"] != self.contract.hash:
                     raise ValueError("adapter is not registered for this contract")
                 try:
-                    literal_value(args["input_literal"])
+                    literal = self._literal(args["input_literal"])
                 except ValueError as exc:
                     raise ValueError(f"input_literal {str(args['input_literal'])[:200]!r}: {exc}; write one Python "
                                      "literal with strings quoted inside it, e.g. \"'hello world'\" or \"{'a': 'b'}\"") from exc
                 self._runtime_slot()
                 outcome = await run_literal_cases(self.sandbox, self.base_env, self.contract,
-                                                   self.approved.harness, [args["input_literal"]], python=self.python)
+                                                   self.approved.harness, [literal], python=self.python)
                 data = outcome_dict(outcome)
                 if outcome.kind == "passed":
-                    self.passing_control, self.result.control = True, args["input_literal"]
+                    self.passing_control, self.result.control = True, literal
                     effect = "supports"
             elif name == "inspect_doc_and_source":
                 self._schema(args, ("symbol",), ("start_line", "end_line"))
-                if args["symbol"] not in self.contract.apis:
-                    raise ValueError("symbol is not allowlisted for this contract")
+                symbol = self._symbol(args["symbol"])
                 start, end = args.get("start_line", 1), args.get("end_line", 30)
-                if type(start) is not int or type(end) is not int or start < 1 or not start <= end <= start + 39:
-                    raise ValueError("inspection accepts at most 40 lines: integer start_line >= 1 and "
-                                     "end_line <= start_line + 39")
-                path, source = self.index.lookup(args["symbol"])
-                if not path or not source:
-                    raise ValueError("allowlisted source is unavailable")
-                node = ast.parse(source).body[0]
-                data = {"symbol": args["symbol"], "package_revision": self.contract.package_revision,
-                        "path": path, "docstring": (ast.get_docstring(node) or "")[:4000],
-                        "source": "\n".join(source.splitlines()[start - 1:end]),
-                        "source_hash": sha256_text(source),
-                        "contract_evidence": [asdict(e) for e in self.contract.evidence],
-                        "documentation": documentation_context(self.documents, self.contract.evidence)}
+                if type(start) is not int or type(end) is not int or start < 1 or end < start:
+                    raise ValueError("inspection takes integer line numbers: start_line >= 1 and end_line >= start_line")
+                end = min(end, start + 39)  # at most 40 lines; a wider request is narrowed, not refused
+                data = self._inspection(symbol, start, end)
                 self.inspected = True
             elif name == "check_boundary_neighborhood":
                 self._schema(args, ("candidate_id", "profile"))
@@ -305,12 +383,14 @@ async def investigate_candidate(client, tools: RefutationTools, initial, *, name
     except (ValueError, TypeError) as exc:
         tools.result.reason = f"candidate cannot be safely replayed: {exc}"
         return tools.result
+    evidence = await tools.gather_evidence()
     lookup_enabled = tools.online_lookup and not tools.airgapped and tools.tavily is not None
     messages = [{"role": "system", "content": investigate_system(lookup_enabled)},
                 {"role": "user", "content": json.dumps({"contract": tools.contract.to_dict(),
                     "candidate_id": tools.candidate_id, "adapter_id": tools.contract.hash,
                     "candidate": outcome_dict(initial), "suggested_control": tools.approved.control_input,
-                    "replay_matches": [r["matched"] for r in tools.result.replays]})}]
+                    "replay_matches": [r["matched"] for r in tools.result.replays],
+                    "controller_checks": evidence})}]
     def parse_action(payload):
         if not isinstance(payload, dict):
             raise ValueError("investigator must return an object")

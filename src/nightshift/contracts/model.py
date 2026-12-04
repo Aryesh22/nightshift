@@ -46,8 +46,12 @@ class Contract:
     apis: tuple[str, ...]
     claim: str
     evidence: tuple[Evidence, ...]
-    # Python expression over `x`; inputs where it is False are outside the contract.
+    # Python expression over `x`; inputs where it is False are outside the contract. When `domain` is set,
+    # the controller compiled this from it.
     precondition: str = "True"
+    # The documented input domain as canonical JSON (nightshift.contracts.domain), or "" for a contract
+    # whose precondition was written directly. It also defines the generated inputs.
+    domain: str = ""
     equivalence: Equivalence = "exact"
     status: Status = "explicit"
     exclusions: tuple[str, ...] = ()  # documented unsupported or unspecified cases

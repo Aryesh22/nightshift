@@ -306,3 +306,27 @@ def test_evaluation_checks_the_sandbox_before_any_model_call(monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("model client created before preflight")))
     with pytest.raises(SystemExit, match="sandbox not ready: Docker is not reachable"):
         main(["--fixtures", "--tasks", "toycodec"])
+
+
+def test_repeated_evaluations_report_each_defect_as_k_of_n():
+    from nightshift.eval import repeats_markdown, summarize_repeats
+
+    tasks = [EvalTask("codec", "file:///codec", "codec", known_defects=("strip", "slug")),
+             EvalTask("ver", "file:///ver", "ver", known_defects=("prerelease",)),
+             EvalTask("clean", "file:///clean", "clean", negative_control=True)]
+
+    def run(exposed, false_alarms=0):
+        core = compute_metrics("core", [], tasks)
+        core.exposed_defects, core.known_defects_total = sorted(exposed), 3
+        core.known_defect_recall, core.false_alarms = len(exposed) / 3, false_alarms
+        return EvaluationResult("bench", [t.task_id for t in tasks], compute_metrics("baseline", [], tasks), core)
+
+    summary = summarize_repeats([run({"codec:strip", "codec:slug"}), run({"codec:slug"}, false_alarms=1),
+                                 run({"codec:strip", "codec:slug"})], tasks)
+    core = summary["systems"]["core"]
+    # A defect no run found is still listed, as 0/3.
+    assert core["per_defect"] == {"codec:slug": 3, "codec:strip": 2, "ver:prerelease": 0}
+    assert core["reliably_found"] == ["codec:slug", "codec:strip"]
+    assert core["false_alarms_per_run"] == [0, 1, 0] and core["mean_recall"] == round(5 / 9, 4)
+    text = repeats_markdown(summary)
+    assert "| ver:prerelease | 0/3 | 0/3 |" in text and "| Reliably found | 0/3 | 2/3 |" in text

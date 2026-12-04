@@ -657,13 +657,29 @@ def _parse_contract(value: dict, bundle: DocumentationBundle, package: str, seen
                               f"{domain['type']!r}")
         if kind is not None and kind not in domains.TYPES:
             raise DomainError(f"{apis[0]} takes a {kind}; domains cover only {', '.join(domains.TYPES)} inputs")
+        # A rule that rejects an input the documentation itself uses contradicts the documentation, so it is
+        # dropped, not the whole domain (vercanon: {"excludes": ".post1devch!"} banned the '.' of every version;
+        # {"excludes": "vV"}, where the docs allow a v prefix, passed because '1.0' still did).
+        wrong, seen_rules, dropped = [], set(), []
+        for documented_value in documented_inputs(bundle, apis[0], kind) if kind in domains.TYPES else []:
+            for part, rule in domains.contradicted(domain, documented_value):
+                key = (part, json.dumps(rule, sort_keys=True))
+                if key not in seen_rules:
+                    seen_rules.add(key)
+                    wrong.append((part, rule))
+                    dropped.append(f"the rule {rule!r} on part {'.'.join(part) or 'x'} rejects the documented "
+                                   f"input {documented_value!r}"[:300])
+        if wrong:
+            domain = domains.without(domain, wrong)
+            exclusions += [f"dropped {note}" for note in dropped]
         predicate = domains.compile_precondition(domain)
         unrestricted = domains.is_unrestricted(domain)
         unmodeled = value.get("unmodeled") or []
         exclusions += [f"unmodeled restriction: {text}" for text in (unmodeled if isinstance(unmodeled, list) else [unmodeled])
                        if isinstance(text, str) and text.strip()]
         refusal = ("the domain states only types: add each documented restriction as a rule on the part it "
-                   "restricts (keys, values, items or x itself)")
+                   "restricts (keys, values, items or x itself)"
+                   + (f" (dropped as contradicting the documentation: {'; '.join(dropped)[:600]})" if dropped else ""))
         fixes = (refusal + ", and quote the passage that defines the domain", refusal, refusal + ", and quote the "
                  "passage that defines it")
     elif "precondition" not in value:

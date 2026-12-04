@@ -436,6 +436,33 @@ def _rule_holds(rule, value: str) -> bool | None:
     return None
 
 
+def contradicted(domain: dict, value, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], object]]:
+    """Every (part, rule) whose rule rejects its part of `value`. Patterns are left out: a model's regex is
+    never matched in-process, and a grammar is not dropped for one input."""
+    kind, found = domain["type"], []
+    if kind == "str" and isinstance(value, str):
+        found = [(path, rule) for rule in domain["rules"]
+                 if not (isinstance(rule, dict) and "pattern" in rule) and _rule_holds(rule, value) is False]
+    elif kind == "dict" and isinstance(value, dict):
+        for key, item in value.items():
+            found += contradicted(domain["keys"], key, (*path, "keys"))
+            found += contradicted(domain["values"], item, (*path, "values"))
+    elif kind == "list" and isinstance(value, (list, tuple)):
+        for item in value:
+            found += contradicted(domain["items"], item, (*path, "items"))
+    return found
+
+
+def without(domain: dict, items: list[tuple[tuple[str, ...], object]]) -> dict:
+    """A copy of `domain` without the given (part, rule) pairs."""
+    revised = copy.deepcopy(domain)
+    for path, rule in items:
+        node = node_at(revised, list(path))
+        if rule in node.get("rules", []):
+            node["rules"].remove(rule)
+    return parse_domain(revised)
+
+
 def explain_rejection(domain: dict, value, path: tuple[str, ...] = ()) -> str | None:
     """Which part and rule exclude `value`, e.g. "the rule 'no_surrounding_whitespace' on part values.values
     rejects '  welcome  '", or None. Pattern rules are skipped: a model's regex is never matched in-process."""

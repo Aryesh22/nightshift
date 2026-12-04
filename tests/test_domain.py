@@ -1,5 +1,6 @@
 """The structured domain: the model states documented restrictions, the controller writes precondition and strategy."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -149,18 +150,19 @@ def test_words_for_unsupported_forms_point_to_the_grammar_pattern():
             {"excludes": "post-releases (.post1), dev releases (.dev1), epochs (1!2.0)"}]})
 
 
-def test_a_domain_that_accepts_no_input_names_the_rule_that_rejects_a_documented_one(tmp_path):
+def test_a_rule_a_documented_input_contradicts_is_dropped(tmp_path):
+    # vercanon: {"excludes": ".post1devch!"} banned the '.' of every version, so the domain accepted no input and
+    # the contract was lost. The rule contradicts the documentation's own inputs, so it goes, not the domain.
     from tests.test_core_v11 import versions_bundle, versions_contract
     from nightshift.pipeline.contracts_stage import parse_contracts
 
+    grammar = {"pattern": r"v?[0-9]+(\.[0-9]+)+(rc|a|b)?[0-9]*", "ignore_case": True}
     payload = versions_contract(None)
     payload["contracts"][0].pop("precondition")
-    payload["contracts"][0]["domain"] = {"type": "str", "rules": [
-        {"excludes": ".post1devch!"}, {"pattern": r"v?[0-9]+(\.[0-9]+)+(rc|a|b)?[0-9]*", "ignore_case": True}]}
-    rejected = []
-    with pytest.raises(ValueError):
-        parse_contracts(payload, versions_bundle(tmp_path), "verlib", 1, rejected=rejected)
-    assert "the rule {'excludes': '.post1devch!'} on part x rejects" in rejected[0]
+    payload["contracts"][0]["domain"] = {"type": "str", "rules": [{"excludes": ".post1devch!"}, grammar]}
+    [contract] = parse_contracts(payload, versions_bundle(tmp_path), "verlib", 1)
+    assert json.loads(contract.domain)["rules"] == [grammar]
+    assert any("{'excludes': '.post1devch!'} on part x rejects the documented input" in e for e in contract.exclusions)
 
 
 def test_a_rejected_documented_input_is_explained_by_part_and_rule():
